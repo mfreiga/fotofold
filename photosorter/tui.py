@@ -1,0 +1,610 @@
+"""The terminal interface: a welcome screen, a prompt and /commands."""
+
+import re
+import shlex
+import sys
+import webbrowser
+from collections import Counter
+from contextlib import contextmanager
+from pathlib import Path
+
+from rich.console import Console, Group
+from rich.markup import escape
+from rich.panel import Panel
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from rich.table import Table
+from rich.text import Text
+
+from . import APP_NAME, __version__
+from . import settings as settings_mod
+from .executor import apply, restore, undo_last
+from .geo import Places
+from .library import REVIEW_DIR, UNSORTED_DIR, Library
+from .planner import Plan, analyze, build_plan, resort_dir
+from .scan import Item, exiftool_path
+from .settings import Home, Settings
+
+console = Console(highlight=False)
+ACCENT = "cyan"
+
+COMMANDS = {
+    "/help": "Show all commands",
+    "/sort": "Sort a folder: /sort <folder> (or just paste or drag the folder in)",
+    "/settings": "Show your settings",
+    "/set": "Change a setting: /set <name> <value>",
+    "/output": "Change where sorted photos go: /output <folder>",
+    "/home": "List homes, /home add <city> [radius km], /home remove <name>",
+    "/alias": "List trip name aliases, /alias <place> = <name>, /alias remove <place>",
+    "/review": "Open the duplicates review page",
+    "/restore": "Sort what's left in a review group into the right folders: /restore <number|all>",
+    "/undo": "Undo the last sort (removes the copies it made)",
+    "/quit": "Leave",
+}
+PREVIEW_COMMANDS = {
+    "/go": "Copy everything as shown",
+    "/rename": "Rename a trip folder: /rename <number> <new name>",
+    "/cancel": "Stop without copying anything",
+}
+
+
+# ---------------------------------------------------------------- input
+
+
+def _make_prompt():
+    if not sys.stdin.isatty():
+        return lambda label: input(label)
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.completion import Completer, Completion, PathCompleter
+    from prompt_toolkit.document import Document
+    from prompt_toolkit.history import FileHistory
+
+    paths = PathCompleter(expanduser=True, only_directories=True)
+
+    class _Completer(Completer):
+        def get_completions(self, document, complete_event):
+            text = document.text_before_cursor
+            if text.startswith("/") and " " not in text and "/" not in text[1:]:
+                for cmd, desc in {**COMMANDS, **PREVIEW_COMMANDS}.items():
+                    if cmd.startswith(text):
+                        yield Completion(cmd, start_position=-len(text), display_meta=desc)
+                return
+            if text.startswith("/set ") and text.count(" ") == 1:
+                part = text[5:]
+                for key in settings_mod.DESCRIPTIONS:
+                    if key.startswith(part):
+                        yield Completion(key, start_position=-len(part))
+                return
+            for prefix in ("/sort ", "/output ", ""):
+                if text.startswith(prefix) and (prefix or not is_command(text.split(" ")[0])):
+                    sub = Document(text[len(prefix):])
+                    yield from paths.get_completions(sub, complete_event)
+                    return
+
+    settings_mod.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    session = PromptSession(
+        history=FileHistory(str(settings_mod.CONFIG_DIR / "history")),
+        completer=_Completer(),
+        complete_while_typing=True,
+    )
+    return lambda label: session.prompt(label)
+
+
+def is_command(word: str) -> bool:
+    return word in COMMANDS or word in PREVIEW_COMMANDS or word in ("/exit", "/q")
+
+
+def parse_path(text: str) -> Path:
+    """Accepts typed, pasted or dragged-in paths (quoted or with backslash-escaped spaces)."""
+    t = text.strip()
+    if len(t) >= 2 and t[0] == t[-1] and t[0] in "'\"":
+        t = t[1:-1]
+    elif "\\" in t:
+        try:
+            t = " ".join(shlex.split(t))
+        except ValueError:
+            pass
+    return Path(t).expanduser()
+
+
+# ---------------------------------------------------------------- output helpers
+
+
+@contextmanager
+def progress_bar():
+    with Progress(
+        SpinnerColumn(), TextColumn("{task.description}"), BarColumn(), MofNCompleteColumn(),
+        TimeElapsedColumn(), console=console, transient=True,
+    ) as p:
+        tasks: dict[str, int] = {}
+
+        def update(stage: str, done: int, total: int) -> None:
+            if stage not in tasks:
+                tasks[stage] = p.add_task(stage, total=total)
+            p.update(tasks[stage], completed=done, total=total)
+
+        yield update
+
+
+def info(msg: str) -> None:
+    console.print(f"  {msg}")
+
+
+def error(msg: str) -> None:
+    console.print(f"  [red]✗[/] {msg}")
+
+
+def ok(msg: str) -> None:
+    console.print(f"  [green]✓[/] {msg}")
+
+
+def _fmt_days(start, end) -> str:
+    if start == end:
+        return f"{start:%-d %b %Y}"
+    if start.year == end.year:
+        return f"{start:%-d %b} – {end:%-d %b %Y}"
+    return f"{start:%-d %b %Y} – {end:%-d %b %Y}"
+
+
+def _count(items: list[Item]) -> tuple[int, int]:
+    videos = sum(1 for i in items if i.kind == "video")
+    return len(items) - videos, videos
+
+
+# ---------------------------------------------------------------- the app
+
+
+class App:
+    def __init__(self) -> None:
+        self.s: Settings = settings_mod.load()
+        self.ask = _make_prompt()
+        self._places: Places | None = None
+        self._lib: Library | None = None
+
+    # -- shared resources
+
+    @property
+    def places(self) -> Places:
+        if self._places is None:
+            with console.status("Loading place names…"):
+                self._places = Places()
+        return self._places
+
+    @property
+    def lib(self) -> Library:
+        root = self.s.output_path
+        if self._lib is None or self._lib.root != root:
+            if self._lib:
+                self._lib.close()
+            root.mkdir(parents=True, exist_ok=True)
+            self._lib = Library(root)
+        return self._lib
+
+    # -- screens
+
+    def banner(self) -> None:
+        homes = " · ".join(f"{h.name} ({h.radius_km:g} km)" for h in self.s.homes) or "none"
+        lines = Table.grid(padding=(0, 2))
+        lines.add_column(style="dim")
+        lines.add_column()
+        lines.add_row("Output", str(self.s.output_path or "not set yet"))
+        lines.add_row("Homes", homes)
+        if self.s.output_path and (self.s.output_path / ".photosorter").exists():
+            n = self.lib.db.execute("SELECT COUNT(*) FROM files WHERE status='sorted'").fetchone()[0]
+            g = len(self.lib.open_groups())
+            lines.add_row("Library", f"{n:,} files sorted · {g} duplicate group{'s' if g != 1 else ''} to review")
+        title = Text.assemble(("▣ ", ACCENT), (APP_NAME, f"bold {ACCENT}"), (f"  v{__version__}", "dim"))
+        body = Group(
+            Text("Sorts photos into year and trip folders, and finds duplicates. Fully offline.", style="dim"),
+            Text(""),
+            lines,
+        )
+        console.print()
+        console.print(Panel(body, title=title, title_align="left", border_style=ACCENT, padding=(1, 2)))
+        console.print("  Drag a folder in (or type its path) to sort it. [bold]/help[/] for commands.\n")
+
+    def help(self, preview: bool = False) -> None:
+        t = Table.grid(padding=(0, 3))
+        t.add_column(style=f"bold {ACCENT}")
+        t.add_column()
+        for cmd, desc in (PREVIEW_COMMANDS | COMMANDS if preview else COMMANDS).items():
+            t.add_row(cmd, escape(desc))
+        console.print(Panel(t, title="Commands", title_align="left", border_style="dim"))
+
+    def show_settings(self) -> None:
+        t = Table(box=None, padding=(0, 2), show_header=True, header_style="dim")
+        t.add_column("Setting", style=f"bold {ACCENT}")
+        t.add_column("Value")
+        t.add_column("What it does", style="dim")
+        for key, desc in settings_mod.DESCRIPTIONS.items():
+            value = getattr(self.s, key)
+            shown = ("on" if value else "off") if isinstance(value, bool) else str(value or "—")
+            t.add_row(key, shown, desc)
+        homes = "\n".join(f"{h.name}  ({h.lat:.4f}, {h.lon:.4f}, {h.radius_km:g} km)" for h in self.s.homes)
+        aliases = "\n".join(f"{k} → {v}" for k, v in self.s.place_aliases.items()) or "—"
+        t.add_row("homes", homes or "—", "Places that are not trips")
+        t.add_row("aliases", aliases, "Names used for trip folders instead")
+        console.print(Panel(t, title="Settings", title_align="left", border_style="dim"))
+        info(f"[dim]Change with /set <name> <value>, /home, /alias. Saved in {settings_mod.SETTINGS_FILE}[/]")
+
+    # -- commands
+
+    def ask_output(self) -> None:
+        console.print("  Where should the sorted photos go? (a folder; it will be created if needed)")
+        default = str(Path("~/Pictures/photos").expanduser())
+        while not self.s.output_folder:
+            answer = self.ask(f"  output [{default}] › ").strip()
+            if is_command(answer.split(" ")[0]):
+                error("First pick the output folder (or press Enter for the default).")
+                continue
+            self.set_output(answer or default)
+
+    def set_output(self, raw: str) -> None:
+        path = parse_path(raw).resolve()
+        if path.exists() and not path.is_dir():
+            error(f"{path} is a file, not a folder.")
+            return
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            error(f"Can't use {path}: {e.strerror}.")
+            return
+        self.s.output_folder = str(path)
+        settings_mod.save(self.s)
+        ok(f"Sorted photos will go to {path}")
+
+    def cmd_set(self, args: str) -> bool:
+        parts = args.split(None, 1)
+        if len(parts) != 2:
+            error("Use: /set <name> <value>. /settings lists the names.")
+            return False
+        if parts[0] == "output_folder":
+            self.set_output(parts[1])
+            return True
+        try:
+            value = settings_mod.set_value(self.s, parts[0], parts[1])
+        except ValueError as e:
+            error(str(e))
+            return False
+        ok(f"{parts[0]} = {value}")
+        return True
+
+    def cmd_home(self, args: str) -> bool:
+        parts = args.split()
+        if not parts:
+            for h in self.s.homes:
+                info(f"{h.name}  ({h.lat:.4f}, {h.lon:.4f}), {h.radius_km:g} km around it")
+            info("[dim]/home add <city> \\[radius km] · /home remove <name>[/]")
+            return False
+        if parts[0] == "remove" and len(parts) > 1:
+            name = " ".join(parts[1:]).lower()
+            before = len(self.s.homes)
+            self.s.homes = [h for h in self.s.homes if h.name.lower() != name]
+            if len(self.s.homes) == before:
+                error(f"No home called '{name}'.")
+                return False
+            settings_mod.save(self.s)
+            ok(f"Removed {name}.")
+            return True
+        if parts[0] == "add" and len(parts) > 1:
+            radius = 40.0
+            words = parts[1:]
+            if len(words) > 1 and re.fullmatch(r"\d+(\.\d+)?", words[-1]):
+                radius = float(words.pop())
+            city = " ".join(words)
+            hits = self.places.find_city(city)
+            if not hits:
+                error(f"Couldn't find a town called '{city}'.")
+                return False
+            label, lat, lon = hits[0]
+            if len(hits) > 1:
+                for i, (lbl, _, _) in enumerate(hits, 1):
+                    info(f"{i}. {lbl}")
+                pick = self.ask("  Which one? [1] › ").strip() or "1"
+                if not pick.isdigit() or not 1 <= int(pick) <= len(hits):
+                    error("Cancelled.")
+                    return False
+                label, lat, lon = hits[int(pick) - 1]
+            name = label.split(",")[0]
+            self.s.homes.append(Home(name, round(lat, 4), round(lon, 4), radius))
+            settings_mod.save(self.s)
+            ok(f"Added home {label} ({radius:g} km).")
+            return True
+        error("Use: /home add <city> \\[radius km] or /home remove <name>")
+        return False
+
+    def cmd_alias(self, args: str) -> bool:
+        args = args.strip()
+        if not args:
+            for k, v in self.s.place_aliases.items():
+                info(f"{k} → {v}")
+            info("[dim]/alias <place> = <name> · /alias remove <place>[/]")
+            return False
+        if args.startswith("remove "):
+            key = args[7:].strip()
+            if self.s.place_aliases.pop(key, None) is None:
+                error(f"No alias for '{key}'.")
+                return False
+            settings_mod.save(self.s)
+            ok(f"Removed alias for {key}.")
+            return True
+        if "=" not in args:
+            error("Use: /alias <place> = <name>, e.g. /alias Balearic Islands = Mallorca")
+            return False
+        key, value = (x.strip() for x in args.split("=", 1))
+        self.s.place_aliases[key] = value
+        settings_mod.save(self.s)
+        ok(f"Trips in {key} will be called {value}.")
+        return True
+
+    def cmd_review(self) -> None:
+        page = self.s.output_path / REVIEW_DIR / "review.html" if self.s.output_path else None
+        if not page or not page.exists():
+            info("No duplicates waiting for review.")
+            return
+        groups = self.lib.open_groups()
+        info(f"{len(groups)} group(s) waiting. Opening {page}")
+        webbrowser.open(page.as_uri())
+
+    def cmd_restore(self, args: str) -> None:
+        groups = self.lib.open_groups()
+        if not groups:
+            info("No duplicate groups waiting for review.")
+            return
+        arg = args.strip().lower()
+        if not arg:
+            trips = self.lib.trips()
+            for g in groups:
+                files = self.lib.group_files(g["rel_dir"])
+                dests = sorted({resort_dir(f, trips, self.s) + "/" for f in files})
+                info(f"Group {g['id']}: {len(files)} file(s) → {', '.join(dests) or 'nothing left'}")
+            info("[dim]Delete the ones you don't want first, then /restore <number> or /restore all[/]")
+            return
+        if arg == "all":
+            moved = restore(self.lib, None, self.s)
+        elif arg.isdigit():
+            if int(arg) not in {g["id"] for g in groups}:
+                error(f"No open group {arg}.")
+                return
+            moved = restore(self.lib, int(arg), self.s)
+        else:
+            error("Use: /restore <number> or /restore all")
+            return
+        ok(f"Sorted {moved} file(s) from the review folder into their folders.")
+
+    def cmd_undo(self) -> None:
+        run = self.lib.last_run()
+        if run is None:
+            info("Nothing to undo.")
+            return
+        n = self.lib.db.execute(
+            "SELECT COUNT(*) FROM actions WHERE run_id=? AND op='copy'", (run["id"],)
+        ).fetchone()[0]
+        info(f"The last sort ({run['started'].replace('T', ' ')}) copied {n} file(s) from {run['source']}.")
+        info("Undo deletes those copies and moves back anything it moved. Your original files are not touched.")
+        if self.ask("  Undo it? [y/N] › ").strip().lower() not in ("y", "yes"):
+            info("Kept as it is.")
+            return
+        result = undo_last(self.lib)
+        ok(f"Removed {result['removed']} copies, moved back {result['moved_back']} file(s).")
+
+    # -- sorting
+
+    def cmd_sort(self, raw: str) -> None:
+        if not raw.strip():
+            error("Which folder? /sort <folder>, or just drag the folder in.")
+            return
+        source = parse_path(raw)
+        if not source.is_dir():
+            error(f"Not a folder: {source}")
+            return
+        source = source.resolve()
+        out = self.s.output_path.resolve()
+        if source == out or out in source.parents:
+            error("That folder is inside your output folder. Pick the folder with the new photos.")
+            return
+        with progress_bar() as update:
+            items, ignored = analyze(source, self.lib, update)
+        if not items:
+            info(f"No photos or videos found in {source}.")
+            return
+        self.preview_loop(source, items, ignored)
+
+    def preview_loop(self, source: Path, items: list[Item], ignored: int) -> None:
+        renames: dict = {}  # trip start date -> name typed with /rename, kept when settings change
+
+        def make_plan() -> Plan:
+            p = build_plan(source, items, ignored, self.lib, self.s, self.places)
+            for t in p.trips:
+                if t.start in renames and not t.existing_dir:
+                    t.custom = renames[t.start]
+            p.assign_names()
+            return p
+
+        plan = make_plan()
+        self.show_preview(plan, items)
+        while True:
+            try:
+                text = self.ask("  preview › ").strip()
+            except (EOFError, KeyboardInterrupt):
+                text = "/cancel"
+            if not text:
+                continue
+            cmd, _, args = text.partition(" ")
+            if cmd == "/go":
+                with progress_bar() as update:
+                    summary = apply(plan, self.lib, update)
+                self.show_done(summary)
+                return
+            if cmd == "/cancel":
+                info("Cancelled. Nothing was copied.")
+                return
+            if cmd == "/rename":
+                trip = self.rename(plan, args)
+                if trip:
+                    renames[trip.start] = trip.custom
+                continue
+            if cmd in ("/set", "/home", "/alias"):
+                handler = {"/set": self.cmd_set, "/home": self.cmd_home, "/alias": self.cmd_alias}[cmd]
+                if handler(args):
+                    plan = make_plan()
+                    self.show_preview(plan, items)
+                continue
+            if cmd == "/settings":
+                self.show_settings()
+                continue
+            if cmd == "/help":
+                self.help(preview=True)
+                continue
+            error("In the preview: /go, /rename, /cancel, /set, /settings, /help")
+
+    def rename(self, plan: Plan, args: str):
+        parts = args.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            error("Use: /rename <number> <new name>, e.g. /rename 1 tenerife")
+            return None
+        trip = next((t for t in plan.trips if t.number == int(parts[0])), None)
+        if trip is None:
+            error(f"There is no trip number {parts[0]}.")
+            return None
+        if trip.existing_dir:
+            error(f"Trip {trip.number} adds photos to the existing folder {trip.existing_dir}, so it keeps that name.")
+            return None
+        trip.custom = parts[1]
+        plan.assign_names()
+        ok(f"Trip {trip.number} → {trip.rel_dir(plan.settings)}")
+        return trip
+
+    def show_preview(self, plan: Plan, scanned: list[Item]) -> None:
+        s = plan.settings
+        photos, videos = _count(scanned)
+        console.print()
+        head = f"Found [bold]{photos:,}[/] photos and [bold]{videos:,}[/] videos"
+        if plan.ignored_files:
+            head += f" [dim]({plan.ignored_files} other files ignored)[/]"
+        info(head)
+
+        # Year folders (everything not in a trip or day trip)
+        loose = [it for it in plan.items if id(it) not in plan.trip_of and it.taken]
+        by_year: dict[int, list[Item]] = {}
+        for it in loose:
+            by_year.setdefault(it.taken.year, []).append(it)
+        if by_year:
+            t = Table(title="Year folders", title_justify="left", title_style="bold", box=None, padding=(0, 2))
+            t.add_column("Folder", style=ACCENT)
+            t.add_column("Photos", justify="right")
+            t.add_column("Videos", justify="right")
+            t.add_column("", style="dim")
+            for year in sorted(by_year):
+                p, v = _count(by_year[year])
+                no_gps = sum(1 for it in by_year[year] if not it.has_gps)
+                where = f"videos in {year}/videos" if v and s.videos_separate_in_year else ""
+                note = ", ".join(x for x in (where, f"{no_gps} without GPS" if no_gps else "") if x)
+                t.add_row(f"{year}/", f"{p:,}", f"{v:,}", note)
+            console.print()
+            console.print(t)
+
+        for kind, title in (("trip", "Trips"), ("daytrip", "Day trips (inside the year folder)")):
+            trips = [tr for tr in plan.trips if tr.kind == kind]
+            if not trips:
+                continue
+            t = Table(title=title, title_justify="left", title_style="bold", box=None, padding=(0, 2))
+            t.add_column("#", style="bold")
+            t.add_column("Folder", style=ACCENT)
+            t.add_column("Dates")
+            t.add_column("Photos", justify="right")
+            t.add_column("Videos", justify="right")
+            t.add_column("", style="dim")
+            for tr in trips:
+                p, v = _count(tr.items)
+                note = "adds to existing folder" if tr.existing_dir else ""
+                t.add_row(str(tr.number), tr.rel_dir(s) + "/", _fmt_days(tr.start, tr.end), f"{p:,}", f"{v:,}", note)
+            console.print()
+            console.print(t)
+
+        console.print()
+        undated = [it for it in plan.items if it.taken is None]
+        if undated:
+            info(f"No date found: [bold]{len(undated)}[/] → {UNSORTED_DIR}/")
+        if plan.groups:
+            kinds = Counter(g.kind for g in plan.groups)
+            label = {"same": "same photo", "similar": "similar shots", "identical": "identical"}
+            detail = ", ".join(f"{n} {label[k]}" for k, n in kinds.items())
+            info(f"Duplicates: [bold]{len(plan.groups)}[/] groups, {plan.extras_count()} file(s) → "
+                 f"{REVIEW_DIR}/ for you to check [dim]({detail})[/]")
+        if plan.identical_skipped:
+            extra = f", {plan.already_in_library} already in your library" if plan.already_in_library else ""
+            info(f"Identical copies skipped: [bold]{plan.identical_skipped}[/] [dim](exact same file{extra})[/]")
+        info(f"[bold]{len(plan.items):,}[/] files will be copied to {s.output_path}. Your originals stay untouched.")
+        console.print()
+        info(f"[bold {ACCENT}]/go[/] to copy · [bold {ACCENT}]/rename[/] <#> <name> · "
+             f"[bold {ACCENT}]/set[/] <setting> <value> · [bold {ACCENT}]/cancel[/]")
+
+    def show_done(self, summary: dict) -> None:
+        console.print()
+        ok(f"Copied {summary['copied']:,} files into {self.s.output_path}")
+        if summary["trips"] or summary["day_trips"]:
+            info(f"{summary['trips']} trip folder(s), {summary['day_trips']} day trip folder(s)")
+        if summary["review_groups"]:
+            info(f"{summary['review_groups']} duplicate group(s) in {REVIEW_DIR}/ — type /review to look at them")
+        info("[dim]Changed your mind? /undo removes everything this run copied.[/]")
+        console.print()
+
+    # -- main loop
+
+    def run(self, argv: list[str]) -> None:
+        self.banner()
+        if not self.s.output_folder:
+            self.ask_output()
+        if argv:
+            self.cmd_sort(" ".join(argv))
+        while True:
+            try:
+                text = self.ask("› ").strip()
+            except KeyboardInterrupt:
+                continue
+            except EOFError:
+                break
+            if not text:
+                continue
+            cmd, _, args = text.partition(" ")
+            if not is_command(cmd):
+                if parse_path(text).exists() or not text.startswith("/"):
+                    self.cmd_sort(text)
+                else:
+                    error(f"Unknown command {cmd}. Type /help.")
+                continue
+            if cmd in ("/quit", "/exit", "/q"):
+                break
+            elif cmd == "/help":
+                self.help()
+            elif cmd == "/sort":
+                self.cmd_sort(args)
+            elif cmd == "/settings":
+                self.show_settings()
+            elif cmd == "/set":
+                self.cmd_set(args)
+            elif cmd == "/output":
+                self.set_output(args) if args.strip() else info(f"Output: {self.s.output_path}")
+            elif cmd == "/home":
+                self.cmd_home(args)
+            elif cmd == "/alias":
+                self.cmd_alias(args)
+            elif cmd == "/review":
+                self.cmd_review()
+            elif cmd == "/restore":
+                self.cmd_restore(args)
+            elif cmd == "/undo":
+                self.cmd_undo()
+            elif cmd in PREVIEW_COMMANDS:
+                info("That works in the preview, after you pick a folder to sort.")
+        info("Bye!")
+
+
+def main() -> None:
+    if not exiftool_path():
+        console.print("[red]exiftool is missing.[/] Install it with:  [bold]brew install exiftool[/]")
+        sys.exit(1)
+    try:
+        App().run(sys.argv[1:])
+    except KeyboardInterrupt:
+        console.print()

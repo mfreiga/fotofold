@@ -1,0 +1,115 @@
+"""User settings: defaults, loading, saving and changing values from the interface."""
+
+import os
+import tomllib
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+
+import tomli_w
+
+CONFIG_DIR = Path(os.environ.get("PHOTOSORTER_CONFIG", "~/.config/photosorter")).expanduser()
+SETTINGS_FILE = CONFIG_DIR / "settings.toml"
+
+
+@dataclass
+class Home:
+    name: str
+    lat: float
+    lon: float
+    radius_km: float = 40.0
+
+
+def _default_homes() -> list[Home]:
+    return [
+        Home("Munich", 48.1374, 11.5755, 40.0),
+        Home("Cairo", 30.0444, 31.2357, 40.0),
+    ]
+
+
+def _default_aliases() -> dict[str, str]:
+    return {"Balearic Islands": "Mallorca"}
+
+
+@dataclass
+class Settings:
+    output_folder: str = ""
+    homes: list[Home] = field(default_factory=_default_homes)
+    trip_min_days: int = 3
+    trip_max_gap_days: int = 3
+    day_trip_min_photos: int = 10
+    trips_inside_year: bool = False
+    videos_separate_in_year: bool = True
+    videos_separate_in_trips: bool = False
+    skip_identical_copies: bool = True
+    find_similar_shots: bool = True
+    similar_shot_seconds: int = 10
+    place_aliases: dict[str, str] = field(default_factory=_default_aliases)
+
+    @property
+    def output_path(self) -> Path | None:
+        return Path(self.output_folder).expanduser() if self.output_folder else None
+
+
+# Shown by /settings. Only these simple values can be changed with /set.
+DESCRIPTIONS = {
+    "output_folder": "Where sorted photos go",
+    "trip_min_days": "Days away in a row for a trip folder",
+    "trip_max_gap_days": "Days without photos that split a trip",
+    "day_trip_min_photos": "Photos for a short trip to get a folder in the year",
+    "trips_inside_year": "Trip folders inside the year folder",
+    "videos_separate_in_year": "Videos in a 'videos' folder inside the year",
+    "videos_separate_in_trips": "Videos in a 'videos' folder inside trips",
+    "skip_identical_copies": "Skip exact copies of the same file",
+    "find_similar_shots": "Group burst shots for review too",
+    "similar_shot_seconds": "Max seconds between burst shots",
+}
+
+
+def load() -> Settings:
+    s = Settings()
+    if not SETTINGS_FILE.exists():
+        return s
+    data = tomllib.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    for f in fields(Settings):
+        if f.name not in data:
+            continue
+        if f.name == "homes":
+            s.homes = [Home(**h) for h in data["homes"]]
+        else:
+            setattr(s, f.name, data[f.name])
+    return s
+
+
+def save(s: Settings) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    SETTINGS_FILE.write_text(tomli_w.dumps(asdict(s)), encoding="utf-8")
+
+
+def set_value(s: Settings, key: str, raw: str) -> str:
+    """Change one simple setting from text typed in the interface. Returns the new value as text."""
+    if key not in DESCRIPTIONS:
+        raise ValueError(f"Unknown setting '{key}'. Type /settings to see them all.")
+    current = getattr(s, key)
+    raw = raw.strip()
+    if isinstance(current, bool):
+        low = raw.lower()
+        if low in ("on", "true", "yes", "1"):
+            value = True
+        elif low in ("off", "false", "no", "0"):
+            value = False
+        else:
+            raise ValueError(f"'{key}' needs on or off.")
+    elif isinstance(current, int):
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ValueError(f"'{key}' needs a whole number.") from None
+        if value < 0:
+            raise ValueError(f"'{key}' can't be negative.")
+    else:
+        value = raw
+    setattr(s, key, value)
+    save(s)
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    return str(value)
