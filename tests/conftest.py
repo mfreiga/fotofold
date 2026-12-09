@@ -1,5 +1,6 @@
 """Shared test setup: a fake photo dump (made once) and a helper that sorts it."""
 
+import atexit
 import os
 import shutil
 import sys
@@ -9,7 +10,9 @@ from pathlib import Path
 import pytest
 
 # Settings are read from here; must be set before photosorter.settings is imported.
-os.environ["PHOTOSORTER_CONFIG"] = tempfile.mkdtemp(prefix="fotofold-test-config-")
+_CONFIG = tempfile.mkdtemp(prefix="fotofold-test-config-")
+atexit.register(shutil.rmtree, _CONFIG, ignore_errors=True)
+os.environ["PHOTOSORTER_CONFIG"] = _CONFIG
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
