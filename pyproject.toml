@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "photosorter"
 version = "0.2.0"
-description = "Sorts a dump of photos and videos into year and trip folders and finds duplicates. Runs fully offline."
+description = "Fotofold: sorts a dump of photos and videos into year and trip folders and finds duplicates. Runs fully offline."
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=2.0",

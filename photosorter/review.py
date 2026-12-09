@@ -106,7 +106,7 @@ def make_compare_sheet(tiles: list[Tile], out: Path) -> None:
 _PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Duplicates to review</title>
+<title>Fotofold · Duplicates to review</title>
 <style>
 :root {{ --bg:#fafafa; --fg:#1d1d1f; --muted:#666; --card:#fff; --line:#e2e2e2; }}
 @media (prefers-color-scheme: dark) {{ :root {{ --bg:#161616; --fg:#eee; --muted:#9a9a9a; --card:#222; --line:#333; }} }}
@@ -123,7 +123,7 @@ img {{ max-width:100%; height:auto; border-radius:6px; }}
 <h1>Duplicates to review ({count} groups)</h1>
 <p class="note">Nothing has been deleted. The kept photo (green) is already in your sorted folders.
 The orange ones are in <code>_review/duplicates/group_NNNN</code>. Delete the ones you don't want,
-then type <code>/restore NUMBER</code> (or <code>/restore all</code>) in the tool: whatever is left gets
+then type <code>/restore NUMBER</code> (or <code>/restore all</code>) in Fotofold: whatever is left gets
 sorted into the right folder by its own date and GPS, as shown under each photo.</p>
 {sections}
 </main></body></html>
