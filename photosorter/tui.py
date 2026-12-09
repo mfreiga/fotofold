@@ -707,8 +707,12 @@ class App:
                 except Stopped as e:
                     self.show_stopped(e)
                     return
-                except KeyboardInterrupt:
-                    info("Cancelled. Nothing was copied.")
+                except KeyboardInterrupt:  # outside the copying itself (that stops with Stopped)
+                    console.print()
+                    if self.unfinished():
+                        self.unfinished_note()
+                    else:
+                        info("Stopped.")
                     return
                 self.show_done(summary)
                 return
