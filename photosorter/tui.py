@@ -47,7 +47,7 @@ COMMANDS = {
     "/merge": "Join two sorted trips: /merge <trip> <trip> [new name]",
     "/split": "Split a sorted trip: /split <trip> <date> [name] (photos from that date on get a new folder)",
     "/resume": "Finish a sort that stopped partway (drive full or unplugged, Ctrl-C)",
-    "/undo": "Undo the last sort (removes the copies it made)",
+    "/undo": "Undo the last sort (removes the copies it made) or the last trip change",
     "/stats": "Overview of your sorted library",
     "/reindex": "Add photos already in the output folder (sorted by hand) to the index",
     "/quit": "Leave",

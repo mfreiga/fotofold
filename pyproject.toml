@@ -17,11 +17,17 @@ dependencies = [
     "tomli-w>=1.0",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
 [project.scripts]
-photosorter = "photosorter.tui:main"
+photosorter = "photosorter.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["photosorter*"]
 
 [tool.setuptools.package-data]
 photosorter = ["data/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
