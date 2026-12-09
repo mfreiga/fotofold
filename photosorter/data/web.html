@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fotofold</title>
+<style>
+  :root {
+    --bg: #f6f6f4; --card: #ffffff; --text: #1d1d1f; --dim: #6e6e73; --line: #e3e3e0;
+    --accent: #0a7c86; --accent-text: #ffffff; --warn: #b4580f; --ok: #2e8a43; --bad: #c0392b;
+    --sel: #e3f4f5; --shadow: 0 1px 2px rgba(0,0,0,.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161618; --card: #222225; --text: #ececee; --dim: #9a9aa0; --line: #343438;
+      --accent: #35b6c2; --accent-text: #0d1f21; --warn: #e59a52; --ok: #5cc777; --bad: #ef6b5e;
+      --sel: #1d3436; --shadow: none;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 14px;
+           padding: 12px 24px; background: var(--card); border-bottom: 1px solid var(--line); }
+  .brand { font-weight: 700; font-size: 18px; }
+  .brand small { font-weight: 400; color: var(--dim); font-size: 12px; margin-left: 4px; }
+  #subtitle { color: var(--dim); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  main { max-width: 1180px; margin: 0 auto; padding: 18px 24px 140px; }
+  h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .04em; color: var(--dim);
+       margin: 28px 0 10px; font-weight: 600; }
+  code { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  button { font: inherit; cursor: pointer; border-radius: 7px; border: 1px solid var(--line);
+           background: var(--card); color: var(--text); padding: 6px 12px; }
+  button:hover { border-color: var(--dim); }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
+  button.danger { color: var(--bad); }
+  button.link { border: none; background: none; color: var(--accent); padding: 4px 6px; }
+  button.small { padding: 2px 9px; font-size: 13px; }
+  button:disabled { opacity: .45; cursor: default; }
+  input[type=text] { font: inherit; padding: 6px 9px; border-radius: 7px; border: 1px solid var(--line);
+                     background: var(--bg); color: var(--text); }
+  input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; }
+  .lead { margin: 4px 0 0; }
+  .dim { color: var(--dim); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 11px; box-shadow: var(--shadow);
+          padding: 12px 14px; margin-bottom: 10px; }
+  .card.selected { background: var(--sel); border-color: var(--accent); }
+  .head { display: flex; align-items: flex-start; gap: 12px; }
+  .head input[type=checkbox] { margin-top: 4px; }
+  .titles { flex: 1; min-width: 0; }
+  .title { border: none; background: none; padding: 0; font-weight: 650; font-size: 16px; text-align: left; color: var(--text); }
+  .title .pen { color: var(--dim); font-weight: 400; font-size: 13px; }
+  .title:disabled { opacity: 1; }
+  .num { color: var(--dim); font-weight: 400; margin-right: 6px; }
+  .meta { color: var(--dim); font-size: 13px; }
+  .strip { display: flex; gap: 6px; margin-top: 10px; overflow: hidden; height: 96px; }
+  .thumb { width: 96px; height: 96px; object-fit: cover; border-radius: 6px; background: var(--line); cursor: zoom-in; flex: none; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 6px; }
+  .grid .thumb { width: 100%; height: auto; aspect-ratio: 1; }
+  .detail { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 4px; }
+  .dayhead { display: flex; align-items: center; gap: 10px; margin: 12px 0 6px; font-weight: 600; font-size: 14px; }
+  .dayhead .dim { font-weight: 400; }
+  .notes { margin: 0; padding-left: 20px; }
+  .notes li { margin: 3px 0; }
+  .banner { border-radius: 10px; padding: 11px 14px; margin: 12px 0; border: 1px solid var(--line); background: var(--card);
+            display: flex; align-items: center; gap: 12px; }
+  .banner .grow { flex: 1; }
+  .banner.warn { border-color: var(--warn); }
+  .bar { position: fixed; left: 0; right: 0; background: var(--card); border-top: 1px solid var(--line);
+         display: flex; align-items: center; gap: 12px; padding: 12px 24px; z-index: 4; }
+  .bar .grow { flex: 1; }
+  #footer { bottom: 0; }
+  #mergebar { bottom: 0; background: var(--sel); border-top-color: var(--accent); }
+  #footer:not([hidden]) ~ #mergebar { bottom: 59px; }
+  .done { text-align: left; }
+  .done h1 { font-size: 22px; margin: 6px 0 8px; }
+  .done .ok { color: var(--ok); }
+  .done p { margin: 6px 0; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; margin: 10px 0; }
+  .tile { border: 2px solid var(--line); border-radius: 10px; padding: 8px; font-size: 13px; }
+  .tile.kept { border-color: var(--ok); }
+  .tile.inreview { border-color: var(--warn); }
+  .tile.del { opacity: .5; border-style: dashed; }
+  .tile .thumb { width: 100%; height: 200px; object-fit: contain; background: var(--bg); }
+  .tile .fname { font-weight: 600; margin-top: 6px; word-break: break-all; }
+  .where.kept { color: var(--ok); }
+  .where.inreview { color: var(--warn); }
+  .tile label { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px; cursor: pointer; }
+  .actions { display: flex; gap: 10px; }
+  #overlay, #lightbox { position: fixed; inset: 0; z-index: 10; display: flex; align-items: center; justify-content: center; }
+  #overlay { background: rgba(0,0,0,.35); }
+  #overlay .box { background: var(--card); border-radius: 14px; padding: 22px 26px; width: min(460px, 90vw); }
+  .progress { height: 10px; border-radius: 5px; background: var(--line); overflow: hidden; margin: 14px 0; }
+  .progress div { height: 100%; background: var(--accent); width: 0; transition: width .3s; }
+  #lightbox { background: rgba(0,0,0,.88); cursor: zoom-out; }
+  #lightbox img { max-width: 94vw; max-height: 94vh; border-radius: 4px; }
+  #toast { position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 20; max-width: 80vw;
+           background: var(--text); color: var(--bg); padding: 9px 16px; border-radius: 9px; box-shadow: 0 4px 16px rgba(0,0,0,.2); }
+  #toast.error { background: var(--bad); color: #fff; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">Fotofold<small id="version"></small></div>
+  <div id="subtitle"></div>
+  <button id="back" title="Close this page and continue in the terminal">Back to terminal</button>
+</header>
+<main id="main"><p class="dim">Loading…</p></main>
+<div id="footer" class="bar" hidden></div>
+<div id="mergebar" class="bar" hidden></div>
+<div id="overlay" hidden></div>
+<div id="lightbox" hidden><img alt=""></div>
+<div id="toast" hidden></div>
+<script>
+"use strict";
+const TOKEN = new URLSearchParams(location.search).get("t") || "";
+const $ = (sel) => document.querySelector(sel);
+const KINDS = [["trip", "Trips"], ["daytrip", "Day trips (inside the year folder)"], ["event", "Events at home (inside the year folder)"]];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+let S = null;               // the last state from Fotofold
+let closed = false;
+let selected = [];          // trips ticked for merging
+let renaming = null;        // card being renamed
+const open = new Set();     // cards with "Show all" open
+const details = new Map();  // their photos, by day
+const ticks = new Map();    // duplicate group id -> ids ticked for deleting
+
+// ---------------------------------------------------------------- talking to Fotofold
+
+async function getState() {
+  const r = await fetch("/api/state", { headers: { "X-Fotofold": TOKEN } });
+  if (!r.ok) throw new Error("gone");
+  S = await r.json();
+}
+
+async function api(action, data = {}) {
+  let j;
+  try {
+    const r = await fetch("/api/" + action, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Fotofold": TOKEN },
+      body: JSON.stringify(data),
+    });
+    j = await r.json();
+  } catch (e) {
+    showClosed();
+    return { ok: false };
+  }
+  if (j.state) S = j.state;
+  if (!j.ok && j.error) toast(j.error, true);
+  else if (j.message) toast(j.message);
+  return j;
+}
+
+// A change to trips, photos or the library: forget what was open, show the new state.
+async function change(action, data) {
+  const j = await api(action, data);
+  if (j.ok) { selected = []; renaming = null; open.clear(); details.clear(); }
+  render();
+  return j;
+}
+
+// ---------------------------------------------------------------- small helpers
+
+function el(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k === "text") e.textContent = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "checked" || k === "disabled" || k === "value") e[k] = v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid === null || kid === undefined || kid === false || kid === "") continue;
+    e.append(kid instanceof Node ? kid : String(kid));
+  }
+  return e;
+}
+const n = (x) => Number(x || 0).toLocaleString("en-US");
+const plural = (x, word, many = word + "s") => `${n(x)} ${x === 1 ? word : many}`;
+function day(iso) { const [y, m, d] = iso.split("-").map(Number); return new Date(y, m - 1, d); }
+function fmtDay(iso) { const d = day(iso); return `${WEEKDAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`; }
+function fmtDays(a, b) {
+  const s = day(a), e = day(b);
+  const dm = (d) => `${d.getDate()} ${MONTHS[d.getMonth()]}`;
+  if (a === b) return `${dm(s)} ${s.getFullYear()}`;
+  if (s.getFullYear() === e.getFullYear()) return `${dm(s)} – ${dm(e)} ${e.getFullYear()}`;
+  return `${dm(s)} ${s.getFullYear()} – ${dm(e)} ${e.getFullYear()}`;
+}
+function size(b) {
+  for (const [u, d] of [["GB", 1e9], ["MB", 1e6], ["KB", 1e3]]) if (b >= d) return `${(b / d).toFixed(1)} ${u}`;
+  return `${b} B`;
+}
+const counts = (o) => plural(o.photos, "photo") + (o.videos ? " · " + plural(o.videos, "video") : "");
+const lastPart = (folder) => folder.split("/").pop();
+
+function thumb(id) {
+  return el("img", { class: "thumb", src: `/thumb/${id}?t=${encodeURIComponent(TOKEN)}`, loading: "lazy", alt: "",
+                     onclick: () => showBig(id) });
+}
+function showBig(id) {
+  const box = $("#lightbox");
+  box.querySelector("img").src = `/thumb/${id}?t=${encodeURIComponent(TOKEN)}&big=1`;
+  box.hidden = false;
+}
+$("#lightbox").addEventListener("click", () => { $("#lightbox").hidden = true; });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    $("#lightbox").hidden = true;
+    if (renaming) { renaming = null; render(); }
+  }
+});
+
+let toastTimer = null;
+function toast(text, error = false) {
+  const t = $("#toast");
+  t.textContent = text;
+  t.className = error ? "error" : "";
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, error ? 7000 : 4000);
+}
+
+// ---------------------------------------------------------------- drawing the page
+
+function render() {
+  if (closed || !S) return;
+  if (S.closed) return showClosed();
+  $("#version").textContent = " " + S.version;
+  const main = $("#main");
+  main.replaceChildren();
+  if (S.mode === "preview") renderPreview(main); else renderLibrary(main);
+  renderBars();
+  renderOverlay();
+}
+
+function renderPreview(main) {
+  const p = S.preview;
+  $("#subtitle").textContent = S.done ? "Copied" : S.stopped ? "Stopped" : "Preview · nothing is copied until you click Copy";
+  if (S.done) return main.append(doneCard());
+  if (S.stopped) return main.append(stoppedCard());
+  main.append(el("p", { class: "lead" },
+    `Found ${plural(p.photos, "photo")} and ${plural(p.videos, "video")} in `, el("code", { text: p.source }),
+    p.ignored ? el("span", { class: "dim", text: ` (${n(p.ignored)} other files ignored)` }) : ""));
+  tripSections(main, p.trips, "preview");
+  if (p.years.length) {
+    main.append(el("h2", { text: "Year folders" }), ...p.years.map(yearCard));
+  }
+  const notes = [];
+  if (p.undated) notes.push(`No date found: ${n(p.undated)} → ${p.unsorted_dir}/`);
+  if (p.groups) notes.push(`Duplicates: ${plural(p.groups, "group")}, ${n(p.extras)} file(s) → ${p.review_dir}/ to check (in the library view after copying)`);
+  if (p.identical) notes.push(`Identical copies skipped: ${n(p.identical)}` + (p.already ? ` (${n(p.already)} already in your library)` : ""));
+  if (p.rename_by_date) notes.push("Files get renamed to their date, like 2025-07-14_15-32-10.jpg (rename_by_date is on)");
+  if (notes.length) main.append(el("h2", { text: "Also" }), el("ul", { class: "notes" }, notes.map((t) => el("li", { text: t }))));
+}
+
+function tripSections(main, trips, where) {
+  for (const [kind, title] of KINDS) {
+    const list = trips.filter((t) => t.kind === kind);
+    if (list.length) main.append(el("h2", { text: title }), ...list.map((t) => tripCard(t, where)));
+  }
+}
+
+function keyOf(t, where) { return where === "preview" ? "t" + t.number : "l" + t.folder; }
+
+function tripCard(t, where) {
+  const key = keyOf(t, where);
+  const isSel = selected.some((x) => x.key === key);
+  const canRename = !(where === "preview" && t.existing);
+  let title;
+  if (renaming === key) {
+    const input = el("input", { type: "text", placeholder: "New name, e.g. ibiza", "aria-label": "New name" });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && input.value.trim()) {
+        change("rename", where === "preview" ? { number: t.number, name: input.value } : { folder: t.folder, name: input.value });
+      }
+    });
+    input.addEventListener("blur", () => { if (renaming === key) { renaming = null; render(); } });
+    setTimeout(() => input.focus(), 0);
+    title = el("div", {}, input, el("span", { class: "dim", text: "  Enter to rename · Esc to cancel" }));
+  } else {
+    title = el("button", { class: "title", disabled: !canRename, title: canRename ? "Click to rename" : "",
+                           onclick: () => { renaming = key; render(); } },
+      el("span", { class: "num", text: "#" + t.number }), lastPart(t.folder),
+      canRename ? el("span", { class: "pen", text: "  ✎ rename" }) : "");
+  }
+  const total = t.photos + t.videos;
+  const isOpen = open.has(key);
+  const card = el("div", { class: "card" + (isSel ? " selected" : "") },
+    el("div", { class: "head" },
+      el("input", { type: "checkbox", title: "Tick two trips to merge them", checked: isSel,
+                    onchange: () => toggleSelect(t, key) }),
+      el("div", { class: "titles" }, title,
+        el("div", { class: "meta" }, `${t.folder}/ · ${fmtDays(t.start, t.end)} · ${counts(t)}`,
+          where === "preview" && t.existing ? " · adds to a folder you already have" : "")),
+      total > t.thumbs.length || isOpen || t.can_split
+        ? el("button", { class: "link", onclick: () => toggleDetail(key, where === "preview"
+            ? { what: "trip", number: t.number } : { what: "libtrip", folder: t.folder }) },
+            isOpen ? "Hide" : (t.can_split ? `Show all ${n(total)} · split` : `Show all ${n(total)}`))
+        : ""),
+    isOpen ? "" : el("div", { class: "strip" }, t.thumbs.map(thumb)));
+  if (isOpen) card.append(detailView(key, t, where));
+  return card;
+}
+
+function yearCard(y) {
+  const key = "y" + y.year;
+  const isOpen = open.has(key);
+  const extra = [y.screenshots ? `${n(y.screenshots)} screenshots` : "", y.messenger ? `${n(y.messenger)} messenger` : ""]
+    .filter(Boolean).join(", ");
+  const total = y.photos + y.videos;
+  const card = el("div", { class: "card" },
+    el("div", { class: "head" },
+      el("div", { class: "titles" }, el("div", { class: "title", text: y.folder }),
+        el("div", { class: "meta" }, counts(y) + (extra ? ` · ${extra}` : ""))),
+      total > y.thumbs.length || isOpen
+        ? el("button", { class: "link", onclick: () => toggleDetail(key, { what: "year", year: y.year }) },
+            isOpen ? "Hide" : `Show all ${n(total)}`)
+        : ""),
+    isOpen ? "" : el("div", { class: "strip" }, y.thumbs.map(thumb)));
+  if (isOpen) card.append(detailView(key, y, "preview"));
+  return card;
+}
+
+async function toggleDetail(key, data) {
+  if (open.has(key)) { open.delete(key); render(); return; }
+  open.add(key);
+  render();
+  if (!details.has(key)) {
+    const j = await api("detail", data);
+    if (j.ok) details.set(key, j.days); else open.delete(key);
+    render();
+  }
+}
+
+function detailView(key, t, where) {
+  const days = details.get(key);
+  if (!days) return el("p", { class: "dim", text: "Loading…" });
+  const box = el("div", { class: "detail" });
+  days.forEach((d, i) => {
+    const head = el("div", { class: "dayhead" }, d.day ? fmtDay(d.day) : "No date",
+      el("span", { class: "dim", text: ` · ${n(d.thumbs.length)}` }));
+    if (t.can_split && i > 0 && d.day) {
+      head.append(el("button", { class: "small", title: "Photos from this day on become a new trip",
+                                 onclick: () => split(t, where, d.day) }, "Split here"));
+    }
+    box.append(head, el("div", { class: "grid" }, d.thumbs.map(thumb)));
+  });
+  return box;
+}
+
+function split(t, where, iso) {
+  const name = prompt(`Photos from ${fmtDay(iso)} on become a new trip.\n\n` +
+                      "Name for it (leave empty to name it after its places):", "");
+  if (name === null) return;
+  change("split", where === "preview" ? { number: t.number, day: iso, name } : { folder: t.folder, day: iso, name });
+}
+
+function toggleSelect(t, key) {
+  const i = selected.findIndex((x) => x.key === key);
+  if (i >= 0) selected.splice(i, 1);
+  else {
+    selected.push({ key, number: t.number, folder: t.folder });
+    if (selected.length > 2) selected.shift();
+  }
+  render();
+}
+
+function doneCard() {
+  const s = S.done;
+  const parts = [s.trips ? plural(s.trips, "trip") : "", s.day_trips ? plural(s.day_trips, "day trip") : "",
+                 s.events ? plural(s.events, "event") : ""].filter(Boolean);
+  return el("div", { class: "card done" },
+    el("h1", {}, el("span", { class: "ok", text: "✓ " }), `Copied ${plural(s.copied, "file")}`),
+    el("p", {}, "Into ", el("code", { text: S.output })),
+    parts.length ? el("p", { text: parts.join(", ") }) : "",
+    s.missing ? el("p", { class: "dim", text: `${n(s.missing)} file(s) were no longer in the folder being sorted and were skipped.` }) : "",
+    s.review_groups ? el("p", { text: `${plural(s.review_groups, "duplicate group")} to check in your library.` }) : "",
+    el("p", { class: "dim", text: "Changed your mind? Undo is in the library view." }),
+    el("div", { class: "actions" }, el("button", { class: "primary", onclick: () => change("library") }, "Open your library")));
+}
+
+function stoppedCard() {
+  const s = S.stopped;
+  return el("div", { class: "card done" },
+    el("h1", { text: `Stopped after ${n(s.done)} of ${n(s.total)}: ${s.reason}.` }),
+    el("p", { text: "Nothing is half-copied, and your originals are untouched." }),
+    el("p", {}, "Type ", el("code", { text: "/resume" }), " in the terminal to carry on (also after closing Fotofold), or Undo in the library view to remove what it copied."),
+    el("div", { class: "actions" }, el("button", { onclick: () => change("library") }, "Open your library")));
+}
+
+function renderLibrary(main) {
+  const L = S.library;
+  $("#subtitle").textContent = "Your library · " + S.output;
+  if (L.unfinished) {
+    main.append(el("div", { class: "banner warn" }, el("div", { class: "grow" },
+      "Your last sort didn't finish. Type ", el("code", { text: "/resume" }),
+      " in the terminal to finish it, or Undo to remove it. Trips can't be changed until then.")));
+  }
+  if (L.last) main.append(undoBanner(L.last));
+  if (L.trips.length) tripSections(main, L.trips, "library");
+  else main.append(el("p", { class: "dim", text: "No trips, day trips or events in your library yet." }));
+  main.append(el("h2", { text: L.groups.length ? `Duplicates to check (${n(L.groups.length)})` : "Duplicates" }));
+  if (!L.groups.length) main.append(el("p", { class: "dim", text: "No duplicates waiting." }));
+  else {
+    main.append(el("p", { class: "dim", text: "Green is the copy that was kept, orange the ones set aside. " +
+      "Tick what you don't want and click Delete (it goes to the Trash); everything left gets sorted into its folder." }));
+    for (const g of L.groups) main.append(groupCard(g));
+  }
+}
+
+function undoBanner(last) {
+  let text, question;
+  if (last.kind === "edit") {
+    text = `Last change: ${last.source} (${last.started}, ${plural(last.files, "file")} moved)`;
+    question = `Undo ${last.source}? The ${plural(last.files, "file")} move back.`;
+  } else if (last.kind === "unfinished") {
+    text = `Unfinished sort from ${last.source}: ${n(last.done)} of ${n(last.total)} copied (${last.started})`;
+    question = "Undo this sort? It deletes the copies it made. Your original files are not touched.";
+  } else {
+    text = `Last sort: ${plural(last.files, "copy", "copies")} from ${last.source} (${last.started})`;
+    question = `Undo the last sort? It deletes the ${plural(last.files, "copy", "copies")} it made. Your original files are not touched.`;
+  }
+  return el("div", { class: "banner" }, el("div", { class: "grow" }, text),
+    el("button", { onclick: () => { if (confirm(question)) change("undo"); } }, "Undo it"));
+}
+
+function groupCard(g) {
+  const t = ticks.get(g.id) || new Set();
+  const tiles = g.files.map((f) => {
+    const info = [f.width ? `${f.width}×${f.height}` : "", size(f.size), f.taken ? f.taken.slice(0, 16) : "no date",
+                  f.gps ? "GPS" : ""].filter(Boolean).join(" · ");
+    return el("div", { class: "tile " + (f.kept ? "kept" : "inreview") + (t.has(f.id) ? " del" : "") },
+      thumb(f.thumb),
+      el("div", { class: "fname", text: f.name }),
+      el("div", { class: "dim", text: info }),
+      el("div", { class: "where " + (f.kept ? "kept" : "inreview"),
+                  text: f.kept ? `kept in ${f.where}/` : `set aside → ${f.where}/` }),
+      el("label", {}, el("input", { type: "checkbox", checked: t.has(f.id), onchange: (e) => {
+        if (e.target.checked) t.add(f.id); else t.delete(f.id);
+        ticks.set(g.id, t);
+        render();
+      } }), "Delete"));
+  });
+  const del = async () => {
+    const all = t.size === g.files.length;
+    if (!confirm(`Move ${plural(t.size, "file")} to the Trash?` + (all ? " That's every copy in this group." : " The rest get sorted into their folders."))) return;
+    const j = await change("review", { group: g.id, delete: [...t] });
+    if (j.ok) ticks.delete(g.id);
+  };
+  const keep = async () => {
+    const j = await change("review", { group: g.id, delete: [] });
+    if (j.ok) ticks.delete(g.id);
+  };
+  return el("div", { class: "card" },
+    el("div", { class: "meta" }, el("b", { text: `Group ${g.id}` }), ` · ${g.kind}`),
+    el("div", { class: "tiles" }, tiles),
+    el("div", { class: "actions" },
+      el("button", { class: "danger", disabled: t.size === 0, onclick: del }, t.size ? `Delete ${n(t.size)}` : "Delete"),
+      el("button", { onclick: keep }, "Keep all")));
+}
+
+function renderBars() {
+  const footer = $("#footer"), mbar = $("#mergebar");
+  footer.replaceChildren();
+  mbar.replaceChildren();
+  const p = S.preview;
+  footer.hidden = !(S.mode === "preview" && p && !S.done && !S.stopped);
+  if (!footer.hidden) {
+    footer.append(el("div", { class: "grow" }, `${plural(p.copy_total, "file")} will be copied to `, el("code", { text: S.output }),
+      el("span", { class: "dim", text: ". Your originals stay untouched." })),
+      el("button", { class: "primary", onclick: copy }, `Copy ${n(p.copy_total)} files`));
+  }
+  mbar.hidden = selected.length === 0;
+  if (selected.length === 1) {
+    mbar.append(el("div", { class: "grow", text: `Tick one more trip to merge it with ${lastPart(selected[0].folder)}.` }),
+      el("button", { onclick: () => { selected = []; render(); } }, "Cancel"));
+  } else if (selected.length === 2) {
+    const [a, b] = [...selected].sort((x, y) => x.number - y.number);
+    const name = el("input", { type: "text", placeholder: "new name (optional)" });
+    const go = () => change("merge", S.mode === "preview"
+      ? { a: a.number, b: b.number, name: name.value } : { a: a.folder, b: b.folder, name: name.value });
+    name.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+    mbar.append(el("div", { class: "grow" }, `Merge ${lastPart(a.folder)} and ${lastPart(b.folder)} into one trip`),
+      name, el("button", { class: "primary", onclick: go }, "Merge"),
+      el("button", { onclick: () => { selected = []; render(); } }, "Cancel"));
+  }
+}
+
+// ---------------------------------------------------------------- copying
+
+async function copy() {
+  const j = await api("go");
+  if (!j.ok) return render();
+  renderOverlay();
+  while (true) {
+    await new Promise((r) => setTimeout(r, 500));
+    try { await getState(); } catch (e) { return showClosed(); }
+    if (!S.busy) break;
+    renderOverlay();
+  }
+  selected = []; renaming = null; open.clear(); details.clear();
+  render();
+}
+
+function renderOverlay() {
+  const o = $("#overlay");
+  o.hidden = !S.busy;
+  if (o.hidden) return;
+  const { done, total } = S.progress;
+  const pct = total ? Math.round((done / total) * 100) : 0;
+  let box = o.querySelector(".box");
+  if (!box) {
+    box = el("div", { class: "box" },
+      el("b", { text: "Copying…" }),
+      el("div", { class: "progress" }, el("div")),
+      el("div", { class: "count dim" }),
+      el("p", { class: "dim", text: "You can stop any time: nothing is left half-copied, and /resume in the terminal carries on." }),
+      el("button", { class: "stop", onclick: async (e) => {
+        e.target.disabled = true; e.target.textContent = "Stopping…";
+        await fetch("/api/stop", { method: "POST", headers: { "Content-Type": "application/json", "X-Fotofold": TOKEN }, body: "{}" });
+      } }, "Stop"));
+    o.replaceChildren(box);
+  }
+  box.querySelector(".progress div").style.width = pct + "%";
+  box.querySelector(".count").textContent = `${n(done)} of ${n(total)} (${pct}%)`;
+}
+
+// ---------------------------------------------------------------- closing
+
+function showClosed() {
+  if (closed) return;
+  closed = true;
+  for (const id of ["#footer", "#mergebar", "#overlay", "#back"]) $(id).hidden = true;
+  $("#subtitle").textContent = "";
+  $("#main").replaceChildren(el("div", { class: "card done" },
+    el("h1", { text: "You're back in the terminal." }),
+    el("p", { class: "dim", text: "You can close this tab. Type /web there to open it again." })));
+}
+
+$("#back").addEventListener("click", async () => {
+  await api("close");
+  showClosed();
+});
+
+// Notice when the terminal closed the page (Ctrl-C there).
+setInterval(async () => {
+  if (closed || (S && S.busy)) return;
+  try { await getState(); } catch (e) { return showClosed(); }
+  if (S.closed) showClosed();
+}, 3000);
+
+getState().then(render).catch(showClosed);
+</script>
+</body>
+</html>

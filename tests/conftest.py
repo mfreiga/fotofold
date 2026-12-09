@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from photosorter.geo import Places  # noqa: E402
 from photosorter.library import INDEX_DIR, Library  # noqa: E402
 from photosorter.planner import analyze, build_plan  # noqa: E402
-from photosorter.settings import Settings  # noqa: E402
+from photosorter.settings import Home, Settings  # noqa: E402
 
 HAVE_TOOLS = bool(shutil.which("exiftool") and shutil.which("ffmpeg"))
 
@@ -43,13 +43,18 @@ def places() -> Places:
     return Places()
 
 
+def dump_homes() -> list[Home]:
+    """The homes the fake dump is made for (there are no default homes)."""
+    return [Home("Munich", 48.1374, 11.5755, 40.0), Home("Cairo", 30.0444, 31.2357, 40.0)]
+
+
 class Sorter:
     """One output folder with its own library and settings."""
 
     def __init__(self, out: Path, places: Places) -> None:
         self.out = out
         self.places = places
-        self.s = Settings(output_folder=str(out))
+        self.s = Settings(output_folder=str(out), homes=dump_homes())
         self.lib = Library(out)
 
     def plan(self, source: Path):

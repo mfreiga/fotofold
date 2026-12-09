@@ -29,6 +29,7 @@ photos/
 - **Safe to stop.**
   - `/undo` takes back the last sort or trip change.
   - If copying stops (full drive, unplugged drive, Ctrl-C), `/resume` carries on where it stopped.
+- **A web version.** `/web` shows the preview or your library in your browser, with your photos: rename, merge and split trips, copy, and go through duplicates by clicking.
 - **Fast on Mac drives (APFS).** Copies on the same drive take no extra space.
 
 ## Setup
@@ -56,12 +57,10 @@ photosorter
 
 When it starts for the first time, Fotofold asks where the sorted photos should go (the default is `~/Pictures/photos`).
 
-Next, tell it where home is: photos taken at home go into the year folder instead of a trip. The default homes are Munich and Cairo, so replace them with yours:
+Next, tell it where home is: photos taken at home go into the year folder instead of a trip. Add one or more homes:
 
 ```
 /home add Berlin
-/home remove Munich
-/home remove Cairo
 ```
 
 ## Using it
@@ -69,6 +68,8 @@ Next, tell it where home is: photos taken at home go into the year folder instea
 1. Drag a folder into the terminal window (or type `/sort <folder>`). Fotofold scans it and shows a preview of where everything will go.
 2. Change trips in the preview if you like: `/rename 2 ibiza`, `/merge 2 3 spain` or `/split 2 2025-07-20`.
 3. Type `/go` to copy.
+
+Prefer clicking? `cd` into the folder with the photos, start `photosorter` there and type `/web` (or type `/web` in the preview). The preview opens in your browser, with your photos. Started somewhere without photos, `/web` shows your library instead: trips, duplicates and Undo. Ctrl-C in the terminal, or **Back to terminal** on the page, closes it. It runs only on your own computer.
 
 Sorting the same folder again later only copies what's new. New photos from a trip you already have join that trip's folder.
 
@@ -81,6 +82,7 @@ Sorting the same folder again later only copies what's new. New photos from a tr
 | `/rename`, `/merge`, `/split` | Change trips, in the preview or afterwards |
 | `/undo` | Undo the last sort or trip change |
 | `/resume` | Finish a sort that stopped partway |
+| `/web` | The preview or your library in your browser, with your photos |
 | `/stats` | Overview of your library |
 | `/reindex` | Add photos you put in the library by hand |
 | `/settings`, `/set <name> <value>` | Show or change settings |
@@ -113,6 +115,8 @@ See them with `/settings` and change them with `/set <name> <value>`, e.g. `/set
 
 **Place names:** `/alias <place> = <name>` names trips differently, e.g. `/alias Balearic Islands = Mallorca`.
 
-## Credits
+## License
 
-Place names come from [GeoNames](https://www.geonames.org), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+MIT, see [LICENSE](LICENSE).
+
+The place names (the files in `photosorter/data/` except `web.html`) come from [GeoNames](https://www.geonames.org) and are licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), not MIT.

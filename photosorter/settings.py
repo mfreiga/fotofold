@@ -19,13 +19,6 @@ class Home:
     radius_km: float = 40.0
 
 
-def _default_homes() -> list[Home]:
-    return [
-        Home("Munich", 48.1374, 11.5755, 40.0),
-        Home("Cairo", 30.0444, 31.2357, 40.0),
-    ]
-
-
 def _default_aliases() -> dict[str, str]:
     return {"Balearic Islands": "Mallorca"}
 
@@ -33,7 +26,7 @@ def _default_aliases() -> dict[str, str]:
 @dataclass
 class Settings:
     output_folder: str = ""
-    homes: list[Home] = field(default_factory=_default_homes)
+    homes: list[Home] = field(default_factory=list)  # each user adds their own with /home add
     trip_min_days: int = 3
     trip_max_gap_days: int = 3
     day_trip_min_photos: int = 10

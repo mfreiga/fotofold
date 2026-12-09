@@ -1,5 +1,6 @@
 """The terminal interface: a welcome screen, a prompt and /commands."""
 
+import os
 import re
 import shlex
 import subprocess
@@ -26,8 +27,9 @@ from .library import INDEX_DIR, REVIEW_DIR, UNSORTED_DIR, Library
 from .planner import Plan, analyze, apply_edits, build_plan, merge_trips, own_category, parse_day, reindex, resort_dir, split_trip
 from . import trips as trips_mod
 from .review import KIND_LABEL
-from .scan import Item, exiftool_path
+from .scan import PHOTO_EXT, VIDEO_EXT, Item, exiftool_path
 from .settings import Home, Settings
+from .webui import Preview, WebSession
 
 console = Console(highlight=False)
 ACCENT = "cyan"
@@ -50,13 +52,16 @@ COMMANDS = {
     "/undo": "Undo the last sort (removes the copies it made) or the last trip change",
     "/stats": "Overview of your sorted library",
     "/reindex": "Add photos already in the output folder (sorted by hand) to the index",
+    "/web": "Open it in your browser, with your photos: the folder you started in (or /web <folder>), "
+            "otherwise your library",
     "/quit": "Leave",
 }
 # Commands that only make sense once the output folder is known.
 NEEDS_OUTPUT = {"/sort", "/review", "/stats", "/reindex", "/restore", "/undo", "/resume",
-                "/trips", "/rename", "/merge", "/split"}
+                "/trips", "/rename", "/merge", "/split", "/web"}
 PREVIEW_COMMANDS = {
     "/go": "Copy everything as shown",
+    "/web": "Show this preview in your browser, with your photos",
     "/rename": "Rename a trip folder: /rename <#> <new name>",
     "/merge": "Join two trips into one: /merge <#> <#> [new name]",
     "/split": "Split a trip: /split <#> <date> [name] (photos from that date on become a new trip)",
@@ -194,6 +199,15 @@ def _show_image(path: Path):
         return None
 
 
+def _has_media(root: Path) -> bool:
+    """Whether a folder (or one inside it) has a photo or video. Stops at the first one."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        if any(not f.startswith(".") and os.path.splitext(f)[1].lower() in PHOTO_EXT | VIDEO_EXT for f in filenames):
+            return True
+    return False
+
+
 def _count(items: list[Item]) -> tuple[int, int]:
     videos = sum(1 for i in items if i.kind == "video")
     return len(items) - videos, videos
@@ -231,7 +245,7 @@ class App:
     # -- screens
 
     def banner(self) -> None:
-        homes = " · ".join(f"{h.name} ({h.radius_km:g} km)" for h in self.s.homes) or "none"
+        homes = " · ".join(f"{h.name} ({h.radius_km:g} km)" for h in self.s.homes) or "none yet: /home add <your city>"
         lines = Table.grid(padding=(0, 2))
         lines.add_column(style="dim")
         lines.add_column()
@@ -656,7 +670,59 @@ class App:
 
     # -- sorting
 
-    def cmd_sort(self, raw: str) -> None:
+    def cmd_web(self, args: str) -> None:
+        """/web: the preview of a folder in the browser (the one given, or the one Fotofold was
+        started in), or the library when that folder has no photos."""
+        if args.strip():
+            self.cmd_sort(args, web=True)
+            return
+        here = Path.cwd().resolve()
+        out = self.s.output_path.resolve()
+        if self.unfinished() is not None:
+            info("Your last sort didn't finish, so this opens your library.")
+        elif here in (Path.home().resolve(), Path(here.anchor)) or here == out or out in here.parents \
+                or here in out.parents:
+            info("Opening your library. [dim](To sort a folder: cd into it, start Fotofold there and type /web, "
+                 "or /web <folder>.)[/]")
+        elif not _has_media(here):
+            info(f"No photos in {escape(str(here))}, so this opens your library.")
+        else:
+            self.cmd_sort(str(here), web=True)
+            return
+        self.open_web(None)
+
+    def open_web(self, preview: Preview | None) -> WebSession | None:
+        """Show the page and wait until it's closed. None if it couldn't start."""
+        session = WebSession(self.lib, self.s, lambda: self.places, preview)
+
+        def ready(url: str) -> None:
+            console.print()
+            ok(f"{'The preview' if preview else 'Your library'} is open in your browser.")
+            info(f"[dim]If it didn't open, paste this into your browser: {escape(url)}[/]")
+            info("[dim]Ctrl-C here, or Back to terminal on the page, to continue here.[/]")
+
+        try:
+            session.serve(on_ready=ready)
+        except OSError as e:
+            error(f"Couldn't start the web version: {escape(str(e))}")
+            return None
+        console.print()
+        info("Back in the terminal.")
+        return session
+
+    def web_preview(self, plan: Plan, items: list[Item], edits: list[tuple]) -> bool:
+        """/web in the preview. True when the copy ran there (the preview is over)."""
+        session = self.open_web(Preview(plan, items, edits))
+        if session is not None and session.summary is not None:
+            self.show_done(session.summary)
+            return True
+        if session is not None and session.stopped is not None:
+            self.show_stopped(session.stopped)
+            return True
+        self.show_preview(plan, items)
+        return False
+
+    def cmd_sort(self, raw: str, web: bool = False) -> None:
         if not raw.strip():
             error("Which folder? /sort <folder>, or just drag the folder in.")
             return
@@ -676,9 +742,9 @@ class App:
         if not items:
             info(f"No photos or videos found in {source}.")
             return
-        self.preview_loop(source, items, ignored)
+        self.preview_loop(source, items, ignored, web)
 
-    def preview_loop(self, source: Path, items: list[Item], ignored: int) -> None:
+    def preview_loop(self, source: Path, items: list[Item], ignored: int, web: bool = False) -> None:
         # /rename, /merge and /split typed here, replayed when a setting change makes the plan again.
         edits: list[tuple] = []
 
@@ -691,7 +757,11 @@ class App:
             return p
 
         plan = make_plan()
-        self.show_preview(plan, items)
+        if web:
+            if self.web_preview(plan, items, edits):
+                return
+        else:
+            self.show_preview(plan, items)
         while True:
             try:
                 text = self.ask("  preview › ").strip()
@@ -716,6 +786,10 @@ class App:
                     return
                 self.show_done(summary)
                 return
+            if cmd == "/web":
+                if self.web_preview(plan, items, edits):
+                    return
+                continue
             if cmd == "/cancel" or cmd in QUIT:
                 info("Cancelled. Nothing was copied.")
                 if cmd in QUIT:
@@ -745,7 +819,7 @@ class App:
             if cmd == "/help":
                 self.help(preview=True)
                 continue
-            error("In the preview: /go, /rename, /merge, /split, /cancel, /set, /settings, /help, /quit")
+            error("In the preview: /go, /web, /rename, /merge, /split, /cancel, /set, /settings, /help, /quit")
 
     def rename(self, plan: Plan, args: str):
         parts = args.split(None, 1)
@@ -880,7 +954,8 @@ class App:
             info("Files get renamed to their date, like 2025-07-14_15-32-10.jpg [dim](rename_by_date is on)[/]")
         info(f"[bold]{len(plan.items):,}[/] files will be copied to {s.output_path}. Your originals stay untouched.")
         console.print()
-        info(f"[bold {ACCENT}]/go[/] to copy · [bold {ACCENT}]/rename[/] <#> <name> · [bold {ACCENT}]/merge[/] <#> <#> · "
+        info(f"[bold {ACCENT}]/go[/] to copy · [bold {ACCENT}]/web[/] to see it with your photos · "
+             f"[bold {ACCENT}]/rename[/] <#> <name> · [bold {ACCENT}]/merge[/] <#> <#> · "
              f"[bold {ACCENT}]/split[/] <#> <date> · [bold {ACCENT}]/set[/] <setting> <value> · [bold {ACCENT}]/cancel[/]")
 
     def show_stopped(self, e: Stopped) -> None:
@@ -969,6 +1044,8 @@ class App:
             self.cmd_trips()
         elif cmd in ("/rename", "/merge", "/split"):
             self.cmd_trip_edit(cmd, args)
+        elif cmd == "/web":
+            self.cmd_web(args)
         elif cmd in PREVIEW_ONLY:
             info("That works in the preview, after you pick a folder to sort.")
         return True
