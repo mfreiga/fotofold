@@ -48,9 +48,9 @@ class Trip:
         return (self.end - self.start).days + 1
 
     def base_name(self) -> str:
-        slug = folder_slug(self.custom or self.place)
-        if self.custom and re.search(r"(19|20)\d{2}", slug):
-            return slug
+        if self.custom:
+            return folder_name(self.custom, self.kind, self.start)
+        slug = folder_slug(self.place)
         return f"{slug}_{self.start.year}" if self.kind == "trip" else f"{slug}_{self.start.isoformat()}"
 
     def rel_dir(self, s: Settings) -> str:
@@ -59,6 +59,29 @@ class Trip:
         if self.kind != "trip" or s.trips_inside_year:
             return f"{self.start.year}/{self.name}"
         return self.name
+
+
+def folder_name(name: str, kind: str, start: date) -> str:
+    """Folder name for a name you typed: a trip gets its year added (mallorca_2025), a day trip
+    or event its date (salzburg_2025-08-02); nothing is added if the name has a year already."""
+    slug = folder_slug(name)
+    if re.search(r"(19|20)\d{2}", slug):
+        return slug
+    return f"{slug}_{start.year}" if kind == "trip" else f"{slug}_{start.isoformat()}"
+
+
+def parse_day(text: str, year: int) -> date:
+    """2025-07-20, 20.07.2025 or 20.07. (then in `year`)."""
+    t = text.strip()
+    for fmt in ("%Y-%m-%d", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(t, fmt).date()
+        except ValueError:
+            pass
+    m = re.fullmatch(r"(\d{1,2})\.(\d{1,2})\.?", t)
+    if m:
+        return date(year, int(m[2]), int(m[1]))
+    raise ValueError(f"Didn't understand the date '{text}'. Use 2025-07-20 or 20.07.2025.")
 
 
 @dataclass(eq=False)
@@ -154,6 +177,92 @@ class Plan:
 
     def extras_count(self) -> int:
         return sum(len(g.extras) for g in self.groups)
+
+    def renumber(self) -> None:
+        self.trips.sort(key=lambda t: t.start)
+        for i, t in enumerate(self.trips, 1):
+            t.number = i
+
+    def trip(self, number: int) -> Trip | None:
+        return next((t for t in self.trips if t.number == number), None)
+
+
+# ---------------------------------------------------------------- changes typed in the preview
+
+
+def merge_trips(plan: Plan, a: Trip, b: Trip, name: str | None = None) -> Trip:
+    """Join trip b into trip a (preview only). It becomes a trip if either one is.
+    Raises ValueError if it can't be done here."""
+    if a is b:
+        raise ValueError("Pick two different trips.")
+    if a.existing_dir and b.existing_dir and a.existing_dir != b.existing_dir:
+        raise ValueError(f"Both add to folders you already have ({a.existing_dir}, {b.existing_dir}). "
+                         "Merge those with /merge after sorting.")
+    kind = "trip" if "trip" in (a.kind, b.kind) else a.kind
+    main = a if a.kind == kind else b
+    a.place, a.kind = main.place, kind
+    a.custom = name or main.custom
+    a.existing_dir = a.existing_dir or b.existing_dir
+    a.items = sorted(a.items + b.items, key=lambda it: it.taken)
+    a.start, a.end = min(a.start, b.start), max(a.end, b.end)
+    plan.trips.remove(b)
+    for it in b.items:
+        plan.trip_of[id(it)] = a
+    plan.renumber()
+    return a
+
+
+def split_trip(plan: Plan, t: Trip, day: date, places: Places, name: str | None = None) -> Trip:
+    """Put the photos of trip t from `day` on into a new trip (preview only). Each part is
+    named after its own places and is a trip if it lasts trip_min_days, else a day trip."""
+    s = plan.settings
+    if t.kind == "event":
+        raise ValueError("An event is a single day, so it can't be split.")
+    if t.existing_dir:
+        raise ValueError(f"Trip {t.number} adds photos to {t.existing_dir}, which you already have. "
+                         "Split it with /split after sorting.")
+    first = [it for it in t.items if it.taken.date() < day]
+    second = [it for it in t.items if it.taken.date() >= day]
+    if not first or not second:
+        raise ValueError(f"Pick a day after the first and up to the last day of the trip "
+                         f"({t.start:%d.%m.%Y} – {t.end:%d.%m.%Y}).")
+    parts = []
+    for items in (first, second):
+        start, end = items[0].taken.date(), items[-1].taken.date()
+        kind = "trip" if (end - start).days + 1 >= s.trip_min_days else "daytrip"
+        place = _trip_place(places.lookup([(it.lat, it.lon) for it in items]), s.place_aliases)
+        parts.append((items, start, end, kind, place))
+    items, t.start, t.end, t.kind, t.place = parts[0]
+    t.items = items
+    items, start, end, kind, place = parts[1]
+    new = Trip(kind, place, start, end, items, custom=name)
+    plan.trips.append(new)
+    for it in items:
+        plan.trip_of[id(it)] = new
+    plan.renumber()
+    return new
+
+
+def apply_edits(plan: Plan, edits: list[tuple], places: Places) -> int:
+    """Replay the /rename, /merge and /split typed in the preview on a plan that was made
+    again (after a setting changed). Trips are found by their first day. Returns how many
+    changes no longer fit and were left out."""
+    dropped = 0
+    for op, *args in edits:
+        by_start = {t.start: t for t in plan.trips}
+        try:
+            if op == "rename":
+                start, name = args
+                by_start[start].custom = name
+            elif op == "merge":
+                a, b, name = args
+                merge_trips(plan, by_start[a], by_start[b], name)
+            elif op == "split":
+                start, day, name = args
+                split_trip(plan, by_start[start], day, places, name)
+        except (KeyError, ValueError):
+            dropped += 1
+    return dropped
 
 
 # ---------------------------------------------------------------- duplicates
@@ -470,10 +579,8 @@ def build_plan(
     to_sort, groups, skipped, already = find_duplicates(items, library, known, s)
     lib_trips = lib.trips()
     trips = find_trips(to_sort, s, places, lib_trips) + find_events(to_sort, s, lib_trips)
-    trips.sort(key=lambda t: t.start)
-    for i, t in enumerate(trips, 1):
-        t.number = i
     plan = Plan(source, s, to_sort, trips, groups, skipped, already, ignored)
+    plan.renumber()
     for t in trips:
         for it in t.items:
             plan.trip_of[id(it)] = t

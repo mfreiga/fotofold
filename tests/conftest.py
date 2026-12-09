@@ -94,4 +94,8 @@ def parts_left(root: Path) -> list[Path]:
 def file_hashes(root: Path) -> dict[str, str]:
     from photosorter.fingerprint import sha256_file
 
-    return {p.relative_to(root).as_posix(): sha256_file(p) for p in sorted(root.rglob("*")) if p.is_file()}
+    return {
+        p.relative_to(root).as_posix(): sha256_file(p)
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and INDEX_DIR not in p.relative_to(root).parts
+    }

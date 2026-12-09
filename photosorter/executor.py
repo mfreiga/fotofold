@@ -469,7 +469,11 @@ def undo_last(lib: Library) -> dict | None:
     if run["plan"] is not None and run["summary"] is None:
         removed, moved_back = _discard_unfinished(lib, run["id"])
     unmoved: dict[int, dict] = {}
+    trips_before: list[tuple[int, dict | None]] = []  # from /rename, /merge, /split
     for a in lib.run_actions(run["id"]):
+        if a["op"] == "trip":
+            trips_before.append((int(a["src"]), json.loads(a["dst"])))
+            continue
         dst, src = Path(a["dst"]), Path(a["src"])
         if a["op"] == "copy":
             if dst.exists() and root in dst.resolve().parents:
@@ -479,14 +483,25 @@ def undo_last(lib: Library) -> dict | None:
             src.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(dst, src)
             moved_back += 1
+            if a["op"] == "move_loose":  # a file that isn't in the index
+                continue
             info = unmoved.setdefault(a["file_id"], {"main": None, "companions": []})
             if a["op"] == "move":
                 info["main"] = src
+                lib.db.execute("UPDATE groups SET keeper=? WHERE keeper=?", (_rel(lib.root, src), _rel(lib.root, dst)))
             else:
                 info["companions"].append(src.name)
     for file_id, info in unmoved.items():
         if info["main"] is not None:
             lib.move_file(file_id, _rel(lib.root, info["main"]), "sorted", info["companions"])
+    for trip_id, row in trips_before:  # newest first, so the oldest state is put back last
+        if row is None:
+            lib.db.execute("DELETE FROM trips WHERE id=?", (trip_id,))
+        else:
+            lib.db.execute(
+                "INSERT OR REPLACE INTO trips (id, rel_dir, place, start, end, kind, run_id) VALUES (?,?,?,?,?,?,?)",
+                (row["id"], row["rel_dir"], row["place"], row["start"], row["end"], row["kind"], row["run_id"]),
+            )
     for g in lib.db.execute("SELECT rel_dir FROM groups WHERE run_id=?", (run["id"],)).fetchall():
         (lib.root / g["rel_dir"] / "compare.jpg").unlink(missing_ok=True)
     lib.forget_run(run["id"])
