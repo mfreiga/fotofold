@@ -42,6 +42,7 @@ class Item:
     content_id: str = ""
     duration: float | None = None
     companions: list[Path] = field(default_factory=list)
+    category: str = ""  # "screenshot", "messenger" or ""
     # Filled in by fingerprint.py
     sha: str = ""
     phash: int | None = None
@@ -67,14 +68,12 @@ def exiftool_path() -> str | None:
     return shutil.which("exiftool")
 
 
-def collect_files(root: Path, exclude: Path | None = None) -> tuple[list[Path], int]:
+def collect_files(root: Path, exclude: list[Path] | None = None) -> tuple[list[Path], int]:
+    skip = {p.resolve() for p in exclude or []}
     media, ignored = [], 0
     for dirpath, dirnames, filenames in os.walk(root):
         d = Path(dirpath)
-        dirnames[:] = [
-            n for n in dirnames
-            if not n.startswith(".") and (exclude is None or (d / n).resolve() != exclude)
-        ]
+        dirnames[:] = [n for n in dirnames if not n.startswith(".") and (d / n).resolve() not in skip]
         for name in filenames:
             if name.startswith("."):
                 continue
@@ -90,7 +89,7 @@ def collect_files(root: Path, exclude: Path | None = None) -> tuple[list[Path], 
 _TAGS = [
     "-DateTimeOriginal", "-CreationDate", "-CreateDate",
     "-Composite:GPSLatitude#", "-Composite:GPSLongitude#",
-    "-ImageWidth#", "-ImageHeight#", "-ContentIdentifier", "-Duration#",
+    "-ImageWidth#", "-ImageHeight#", "-ContentIdentifier", "-Duration#", "-UserComment",
 ]
 
 
@@ -164,6 +163,26 @@ def date_from_filename(name: str) -> datetime | None:
     return None
 
 
+_SCREENSHOT = re.compile(
+    r"^(screenshot|screen shot|screen recording|rpreplay|bildschirmfoto|bildschirmaufnahme"
+    r"|capture d.{1,2}[ée]cran|schermata|captura de pantalla)",
+    re.IGNORECASE,
+)
+_MESSENGER = re.compile(
+    r"^((img|vid|aud|ptt)-\d{8}-wa\d+|whatsapp (image|video)|(photo|video)_\d{4}-\d{2}-\d{2}|signal-\d{4}-\d{2}-\d{2})",
+    re.IGNORECASE,
+)
+
+
+def detect_category(name: str, user_comment=None) -> str:
+    """Screenshots (by name, or iPhone's "Screenshot" comment) and messenger files (by name)."""
+    if _SCREENSHOT.match(name) or str(user_comment or "").strip().lower() == "screenshot":
+        return "screenshot"
+    if _MESSENGER.match(name):
+        return "messenger"
+    return ""
+
+
 def _number(value) -> float | None:
     try:
         return float(value)
@@ -191,6 +210,7 @@ def _make_item(path: Path, meta: dict) -> Item:
     item.height = int(_number(meta.get("ImageHeight")) or 0)
     item.content_id = str(meta.get("ContentIdentifier") or "")
     item.duration = _number(meta.get("Duration"))
+    item.category = detect_category(path.name, meta.get("UserComment"))
     return item
 
 
@@ -216,7 +236,7 @@ def _pair_live_photos(items: list[Item]) -> list[Item]:
     return [i for i in items if id(i) not in attached]
 
 
-def scan(root: Path, exclude: Path | None = None, progress: Progress | None = None) -> ScanResult:
+def scan(root: Path, exclude: list[Path] | None = None, progress: Progress | None = None) -> ScanResult:
     paths, ignored = collect_files(root, exclude)
     meta = read_metadata(paths, progress)
     items = [_make_item(p, meta.get(str(p), {})) for p in paths]

@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS files (
     companions TEXT NOT NULL DEFAULT '[]',
     sha TEXT, phash TEXT, size INTEGER, width INTEGER, height INTEGER,
     aspect REAL, sharpness REAL, taken TEXT, date_from TEXT, lat REAL, lon REAL,
-    run_id INTEGER
+    run_id INTEGER, category TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS files_sha ON files(sha);
 CREATE TABLE IF NOT EXISTS trips (
@@ -67,6 +67,7 @@ class LibraryFile:
     date_from: str
     lat: float | None
     lon: float | None
+    category: str = ""
 
     @property
     def has_gps(self) -> bool:
@@ -97,6 +98,10 @@ class Library:
         self.db = sqlite3.connect(root / INDEX_DIR / "index.db")
         self.db.row_factory = sqlite3.Row
         self.db.executescript(_SCHEMA)
+        # Index files made by v1 lack the category column.
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(files)")}
+        if "category" not in cols:
+            self.db.execute("ALTER TABLE files ADD COLUMN category TEXT NOT NULL DEFAULT ''")
         self.db.commit()
 
     def close(self) -> None:
@@ -150,23 +155,29 @@ class Library:
             size=r["size"] or 0, width=r["width"] or 0, height=r["height"] or 0,
             aspect=r["aspect"] or 0.0, sharpness=r["sharpness"] or 0.0,
             taken=datetime.fromisoformat(r["taken"]) if r["taken"] else None,
-            date_from=r["date_from"] or "", lat=r["lat"], lon=r["lon"],
+            date_from=r["date_from"] or "", lat=r["lat"], lon=r["lon"], category=r["category"] or "",
         )
 
-    def add_file(self, rel_path: str, status: str, item, companions: list[str], run_id: int) -> int:
+    def add_file(self, rel_path: str, status: str, item, companions: list[str], run_id: int | None) -> int:
         cur = self.db.execute(
             "INSERT OR REPLACE INTO files (rel_path, status, kind, companions, sha, phash, size, width,"
-            " height, aspect, sharpness, taken, date_from, lat, lon, run_id)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " height, aspect, sharpness, taken, date_from, lat, lon, run_id, category)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 rel_path, status, item.kind, json.dumps(companions), item.sha,
                 f"{item.phash:016x}" if item.phash is not None else None,
                 item.size, item.width, item.height, item.aspect, item.sharpness,
                 item.taken.isoformat() if item.taken else None, item.date_from,
-                item.lat, item.lon, run_id,
+                item.lat, item.lon, run_id, item.category,
             ),
         )
         return cur.lastrowid
+
+    def delete_file(self, file_id: int) -> None:
+        self.db.execute("DELETE FROM files WHERE id=?", (file_id,))
+
+    def known_paths(self) -> set[str]:
+        return {r[0] for r in self.db.execute("SELECT rel_path FROM files")}
 
     def move_file(self, file_id: int, rel_path: str, status: str, companions: list[str]) -> None:
         self.db.execute(
@@ -187,7 +198,7 @@ class Library:
             for r in self.db.execute("SELECT * FROM trips")
         ]
 
-    def save_trip(self, rel_dir: str, place: str, start: date, end: date, kind: str, run_id: int) -> None:
+    def save_trip(self, rel_dir: str, place: str, start: date, end: date, kind: str, run_id: int | None) -> None:
         row = self.db.execute("SELECT id, start, end FROM trips WHERE rel_dir=?", (rel_dir,)).fetchone()
         if row:
             s = min(start, date.fromisoformat(row["start"]))
@@ -226,6 +237,31 @@ class Library:
 
     def close_group(self, number: int) -> None:
         self.db.execute("UPDATE groups SET open=0 WHERE id=?", (number,))
+
+    # ---- overview for /stats ----
+
+    def stats(self) -> dict:
+        q = self.db.execute
+        by_year: dict[str, dict] = {}
+        for r in q("SELECT substr(taken, 1, 4) AS y, kind, COUNT(*) AS n, SUM(size) AS b FROM files"
+                   " WHERE status='sorted' GROUP BY y, kind"):
+            row = by_year.setdefault(r["y"] or "no date", {"photo": 0, "video": 0, "bytes": 0, "trip": 0, "daytrip": 0, "event": 0})
+            row[r["kind"]] += r["n"]
+            row["bytes"] += r["b"] or 0
+        for r in q("SELECT substr(start, 1, 4) AS y, kind, COUNT(*) AS n FROM trips GROUP BY y, kind"):
+            row = by_year.setdefault(r["y"], {"photo": 0, "video": 0, "bytes": 0, "trip": 0, "daytrip": 0, "event": 0})
+            row[r["kind"]] = row.get(r["kind"], 0) + r["n"]
+        review = q("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files WHERE status='review'").fetchone()
+        last = q("SELECT started, source FROM runs WHERE undone=0 ORDER BY id DESC LIMIT 1").fetchone()
+        return {
+            "by_year": by_year,
+            "categories": dict(q("SELECT category, COUNT(*) FROM files WHERE status='sorted' AND category != ''"
+                                 " GROUP BY category").fetchall()),
+            "review_groups": q("SELECT COUNT(*) FROM groups WHERE open=1").fetchone()[0],
+            "review_files": review[0],
+            "review_bytes": review[1],
+            "last_run": dict(last) if last else None,
+        }
 
     # ---- runs and undo ----
 

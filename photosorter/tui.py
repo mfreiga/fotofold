@@ -2,6 +2,7 @@
 
 import re
 import shlex
+import subprocess
 import sys
 import webbrowser
 from collections import Counter
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from rich.console import Console, Group
 from rich.markup import escape
+from rich.padding import Padding
 from rich.panel import Panel
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
@@ -17,10 +19,11 @@ from rich.text import Text
 
 from . import APP_NAME, __version__
 from . import settings as settings_mod
-from .executor import apply, restore, undo_last
+from .executor import apply, finish_group, restore, undo_last
 from .geo import Places
 from .library import REVIEW_DIR, UNSORTED_DIR, Library
-from .planner import Plan, analyze, build_plan, resort_dir
+from .planner import Plan, analyze, build_plan, own_category, reindex, resort_dir
+from .review import KIND_LABEL
 from .scan import Item, exiftool_path
 from .settings import Home, Settings
 
@@ -35,11 +38,15 @@ COMMANDS = {
     "/output": "Change where sorted photos go: /output <folder>",
     "/home": "List homes, /home add <city> [radius km], /home remove <name>",
     "/alias": "List trip name aliases, /alias <place> = <name>, /alias remove <place>",
-    "/review": "Open the duplicates review page",
+    "/review": "Go through duplicate groups: keep or delete (to the Trash). /review page opens the overview",
     "/restore": "Sort what's left in a review group into the right folders: /restore <number|all>",
     "/undo": "Undo the last sort (removes the copies it made)",
+    "/stats": "Overview of your sorted library",
+    "/reindex": "Add photos already in the output folder (sorted by hand) to the index",
     "/quit": "Leave",
 }
+# Commands that only make sense once the output folder is known.
+NEEDS_OUTPUT = {"/sort", "/review", "/stats", "/reindex", "/restore", "/undo"}
 PREVIEW_COMMANDS = {
     "/go": "Copy everything as shown",
     "/rename": "Rename a trip folder: /rename <number> <new name>",
@@ -87,6 +94,13 @@ def _make_prompt():
         complete_while_typing=True,
     )
     return lambda label: session.prompt(label)
+
+
+QUIT = ("/quit", "/exit", "/q")
+
+
+class Quit(Exception):
+    """/quit was typed in the preview or the review."""
 
 
 def is_command(word: str) -> bool:
@@ -145,6 +159,29 @@ def _fmt_days(start, end) -> str:
     return f"{start:%-d %b %Y} – {end:%-d %b %Y}"
 
 
+def _size(n: int) -> str:
+    for unit, div in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if n >= div:
+            return f"{n / div:.1f} {unit}"
+    return f"{n} B"
+
+
+def _describe(f) -> str:
+    dims = f"{f.width}x{f.height} · " if f.width else ""
+    when = f.taken.strftime("%Y-%m-%d %H:%M:%S") if f.taken else "no date"
+    return f"[dim]{dims}{_size(f.size)} · {when}{' · GPS' if f.has_gps else ''}[/]"
+
+
+def _show_image(path: Path):
+    """Open the comparison image in Quick Look (Mac only). Close it with Space to answer."""
+    if sys.platform != "darwin" or not sys.stdin.isatty() or not path.exists():
+        return None
+    try:
+        return subprocess.Popen(["qlmanage", "-p", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+
+
 def _count(items: list[Item]) -> tuple[int, int]:
     videos = sum(1 for i in items if i.kind == "video")
     return len(items) - videos, videos
@@ -200,7 +237,7 @@ class App:
         )
         console.print()
         console.print(Panel(body, title=title, title_align="left", border_style=ACCENT, padding=(1, 2)))
-        console.print("  Drag a folder in (or type its path) to sort it. [bold]/help[/] for commands.\n")
+        console.print("  Drag a folder in (or type its path) to sort it. [bold]/help[/] for commands, [bold]/quit[/] to leave.\n")
 
     def help(self, preview: bool = False) -> None:
         t = Table.grid(padding=(0, 3))
@@ -228,15 +265,29 @@ class App:
 
     # -- commands
 
-    def ask_output(self) -> None:
-        console.print("  Where should the sorted photos go? (a folder; it will be created if needed)")
+    def ask_output(self) -> bool:
+        """First start: ask where sorted photos go. Commands that don't need that folder
+        (/home, /set, /settings, …) work here too. Returns False if the user quits."""
+        question = "  Where should the sorted photos go? (a folder; it will be created if needed)"
+        console.print(question)
         default = str(Path("~/Pictures/photos").expanduser())
         while not self.s.output_folder:
-            answer = self.ask(f"  output [{default}] › ").strip()
-            if is_command(answer.split(" ")[0]):
-                error("First pick the output folder (or press Enter for the default).")
+            try:
+                answer = self.ask(f"  output [{default}] › ").strip()
+            except EOFError:
+                return False
+            cmd = answer.split(" ")[0]
+            if is_command(cmd):
+                if cmd in NEEDS_OUTPUT:
+                    error(f"{cmd} needs the output folder, so pick that first (Enter = the default).")
+                    continue
+                if not self.handle(answer):
+                    return False
+                if not self.s.output_folder:
+                    console.print(question)
                 continue
             self.set_output(answer or default)
+        return True
 
     def set_output(self, raw: str) -> None:
         path = parse_path(raw).resolve()
@@ -336,14 +387,63 @@ class App:
         ok(f"Trips in {key} will be called {value}.")
         return True
 
-    def cmd_review(self) -> None:
-        page = self.s.output_path / REVIEW_DIR / "review.html" if self.s.output_path else None
-        if not page or not page.exists():
+    def cmd_review(self, args: str = "") -> None:
+        groups = self.lib.open_groups()
+        if not groups:
             info("No duplicates waiting for review.")
             return
-        groups = self.lib.open_groups()
-        info(f"{len(groups)} group(s) waiting. Opening {page}")
-        webbrowser.open(page.as_uri())
+        if args.strip() == "page":
+            page = self.s.output_path / REVIEW_DIR / "review.html"
+            info(f"{len(groups)} group(s) waiting. Opening {page}")
+            webbrowser.open(page.as_uri())
+            return
+        info(f"{len(groups)} group(s) to go through. Deleted files go to the Trash; kept ones get sorted.")
+        trips = self.lib.trips()
+        for n, g in enumerate(groups, 1):
+            files = self.lib.group_files(g["rel_dir"])
+            keeper = self.lib.file_by_path(g["keeper"])
+            console.print()
+            console.print(f"  [bold]Group {g['id']}[/] [dim]({n} of {len(groups)}) · {KIND_LABEL.get(g['kind'], g['kind'])}[/]")
+            t = Table.grid(padding=(0, 2))
+            t.add_column(style="bold")
+            for _ in range(3):
+                t.add_column()
+            if keeper:
+                t.add_row("0", keeper.name, _describe(keeper), f"[green]kept in {Path(keeper.rel_path).parent.as_posix()}/[/]")
+            for i, f in enumerate(files, 1):
+                t.add_row(str(i), f.name, _describe(f), f"[yellow]in review → {resort_dir(f, trips, self.s)}/[/]")
+            console.print(Padding(t, (0, 0, 0, 2)))
+            info("[dim]k keep all · d delete the ones in review · 1 2 delete those (0 = the kept one) · "
+                 "Enter skip · q stop[/]")
+            viewer = _show_image(self.lib.root / g["rel_dir"] / "compare.jpg")
+            try:
+                answer = self.ask("  review › ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                answer = "q"
+            finally:
+                if viewer:
+                    viewer.terminate()
+            if answer in QUIT:
+                raise Quit
+            if answer == "q":
+                break
+            if answer in ("", "s"):
+                continue
+            if answer == "k":
+                trash, trash_keeper = [], False
+            elif answer == "d":
+                trash, trash_keeper = files, False
+            elif all(x.isdigit() and int(x) <= len(files) for x in answer.replace(",", " ").split()):
+                picks = {int(x) for x in answer.replace(",", " ").split()}
+                trash = [f for i, f in enumerate(files, 1) if i in picks]
+                trash_keeper = 0 in picks
+            else:
+                error("Didn't get that, skipping this group.")
+                continue
+            trashed, kept = finish_group(self.lib, g, trash, trash_keeper, self.s)
+            ok(f"{trashed} moved to the Trash, {kept} sorted into their folders.")
+        left = len(self.lib.open_groups())
+        info(f"{left} group(s) still waiting." if left else "All duplicate groups done.")
 
     def cmd_restore(self, args: str) -> None:
         groups = self.lib.open_groups()
@@ -370,6 +470,43 @@ class App:
             error("Use: /restore <number> or /restore all")
             return
         ok(f"Sorted {moved} file(s) from the review folder into their folders.")
+
+    def cmd_stats(self) -> None:
+        st = self.lib.stats()
+        if not st["by_year"]:
+            info("Nothing sorted yet.")
+            return
+        t = Table(title="Your library", title_justify="left", title_style="bold", box=None, padding=(0, 2))
+        for col in ("Year", "Photos", "Videos", "Size", "Trips", "Day trips", "Events"):
+            t.add_column(col, justify="left" if col == "Year" else "right", style=ACCENT if col == "Year" else None)
+        total = {"photo": 0, "video": 0, "bytes": 0, "trip": 0, "daytrip": 0, "event": 0}
+        for year in sorted(st["by_year"], key=lambda y: (not y[:1].isdigit(), y)):
+            row = st["by_year"][year]
+            for k in total:
+                total[k] += row.get(k, 0)
+            t.add_row(year, f"{row['photo']:,}", f"{row['video']:,}", _size(row["bytes"]),
+                      str(row["trip"]), str(row["daytrip"]), str(row["event"]))
+        t.add_row("[bold]Total[/]", f"[bold]{total['photo']:,}[/]", f"[bold]{total['video']:,}[/]",
+                  f"[bold]{_size(total['bytes'])}[/]", str(total["trip"]), str(total["daytrip"]), str(total["event"]))
+        console.print()
+        console.print(t)
+        console.print()
+        cats = st["categories"]
+        if cats:
+            info(f"Screenshots: {cats.get('screenshot', 0):,} · messenger files: {cats.get('messenger', 0):,}")
+        if st["review_groups"]:
+            info(f"Waiting for review: {st['review_groups']} group(s), {st['review_files']} file(s), "
+                 f"{_size(st['review_bytes'])} [dim](/review)[/]")
+        if st["last_run"]:
+            info(f"[dim]Last sort: {st['last_run']['started'].replace('T', ' ')} from {st['last_run']['source']}[/]")
+        info("[dim]Sizes are file sizes; copies on the same drive share space, so the disk use can be lower.[/]")
+
+    def cmd_reindex(self) -> None:
+        info(f"Looking for files in {self.s.output_path} that aren't in the index yet…")
+        with progress_bar() as update:
+            r = reindex(self.lib, self.s, update)
+        ok(f"Added {r['added']:,} file(s) ({r['known']:,} were already known), "
+           f"recognised {r['folders']} trip/event folder(s).")
 
     def cmd_undo(self) -> None:
         run = self.lib.last_run()
@@ -435,8 +572,10 @@ class App:
                     summary = apply(plan, self.lib, update)
                 self.show_done(summary)
                 return
-            if cmd == "/cancel":
+            if cmd == "/cancel" or cmd in QUIT:
                 info("Cancelled. Nothing was copied.")
+                if cmd in QUIT:
+                    raise Quit
                 return
             if cmd == "/rename":
                 trip = self.rename(plan, args)
@@ -455,7 +594,7 @@ class App:
             if cmd == "/help":
                 self.help(preview=True)
                 continue
-            error("In the preview: /go, /rename, /cancel, /set, /settings, /help")
+            error("In the preview: /go, /rename, /cancel, /set, /settings, /help, /quit")
 
     def rename(self, plan: Plan, args: str):
         parts = args.split(None, 1)
@@ -496,14 +635,25 @@ class App:
             t.add_column("", style="dim")
             for year in sorted(by_year):
                 p, v = _count(by_year[year])
-                no_gps = sum(1 for it in by_year[year] if not it.has_gps)
-                where = f"videos in {year}/videos" if v and s.videos_separate_in_year else ""
-                note = ", ".join(x for x in (where, f"{no_gps} without GPS" if no_gps else "") if x)
+                cats = Counter(own_category(it, s) for it in by_year[year])
+                normal = [it for it in by_year[year] if not own_category(it, s)]
+                no_gps = sum(1 for it in normal if not it.has_gps)
+                notes = [
+                    f"videos in {year}/videos" if s.videos_separate_in_year and _count(normal)[1] else "",
+                    f"{cats['screenshot']} screenshots" if cats["screenshot"] else "",
+                    f"{cats['messenger']} messenger" if cats["messenger"] else "",
+                    f"{no_gps} without GPS" if no_gps else "",
+                ]
+                note = ", ".join(x for x in notes if x)
                 t.add_row(f"{year}/", f"{p:,}", f"{v:,}", note)
             console.print()
             console.print(t)
 
-        for kind, title in (("trip", "Trips"), ("daytrip", "Day trips (inside the year folder)")):
+        for kind, title in (
+            ("trip", "Trips"),
+            ("daytrip", "Day trips (inside the year folder)"),
+            ("event", "Events at home (inside the year folder)"),
+        ):
             trips = [tr for tr in plan.trips if tr.kind == kind]
             if not trips:
                 continue
@@ -534,6 +684,8 @@ class App:
         if plan.identical_skipped:
             extra = f", {plan.already_in_library} already in your library" if plan.already_in_library else ""
             info(f"Identical copies skipped: [bold]{plan.identical_skipped}[/] [dim](exact same file{extra})[/]")
+        if s.rename_by_date:
+            info("Files get renamed to their date, like 2025-07-14_15-32-10.jpg [dim](rename_by_date is on)[/]")
         info(f"[bold]{len(plan.items):,}[/] files will be copied to {s.output_path}. Your originals stay untouched.")
         console.print()
         info(f"[bold {ACCENT}]/go[/] to copy · [bold {ACCENT}]/rename[/] <#> <name> · "
@@ -542,10 +694,10 @@ class App:
     def show_done(self, summary: dict) -> None:
         console.print()
         ok(f"Copied {summary['copied']:,} files into {self.s.output_path}")
-        if summary["trips"] or summary["day_trips"]:
-            info(f"{summary['trips']} trip folder(s), {summary['day_trips']} day trip folder(s)")
+        if summary["trips"] or summary["day_trips"] or summary["events"]:
+            info(f"{summary['trips']} trip(s), {summary['day_trips']} day trip(s), {summary['events']} event(s)")
         if summary["review_groups"]:
-            info(f"{summary['review_groups']} duplicate group(s) in {REVIEW_DIR}/ — type /review to look at them")
+            info(f"{summary['review_groups']} duplicate group(s) in {REVIEW_DIR}/ — type /review to go through them")
         info("[dim]Changed your mind? /undo removes everything this run copied.[/]")
         console.print()
 
@@ -553,8 +705,15 @@ class App:
 
     def run(self, argv: list[str]) -> None:
         self.banner()
-        if not self.s.output_folder:
-            self.ask_output()
+        try:
+            self.loop(argv)
+        except Quit:
+            pass
+        info("Bye!")
+
+    def loop(self, argv: list[str]) -> None:
+        if not self.s.output_folder and not self.ask_output():
+            return
         if argv:
             self.cmd_sort(" ".join(argv))
         while True:
@@ -564,41 +723,47 @@ class App:
                 continue
             except EOFError:
                 break
-            if not text:
-                continue
-            cmd, _, args = text.partition(" ")
-            if not is_command(cmd):
-                if parse_path(text).exists() or not text.startswith("/"):
-                    self.cmd_sort(text)
-                else:
-                    error(f"Unknown command {cmd}. Type /help.")
-                continue
-            if cmd in ("/quit", "/exit", "/q"):
+            if text and not self.handle(text):
                 break
-            elif cmd == "/help":
-                self.help()
-            elif cmd == "/sort":
-                self.cmd_sort(args)
-            elif cmd == "/settings":
-                self.show_settings()
-            elif cmd == "/set":
-                self.cmd_set(args)
-            elif cmd == "/output":
-                self.set_output(args) if args.strip() else info(f"Output: {self.s.output_path}")
-            elif cmd == "/home":
-                self.cmd_home(args)
-            elif cmd == "/alias":
-                self.cmd_alias(args)
-            elif cmd == "/review":
-                self.cmd_review()
-            elif cmd == "/restore":
-                self.cmd_restore(args)
-            elif cmd == "/undo":
-                self.cmd_undo()
-            elif cmd in PREVIEW_COMMANDS:
-                info("That works in the preview, after you pick a folder to sort.")
-        info("Bye!")
 
+    def handle(self, text: str) -> bool:
+        """Run one typed line. Returns False when the user wants to quit."""
+        cmd, _, args = text.partition(" ")
+        if not is_command(cmd):
+            if parse_path(text).exists() or not text.startswith("/"):
+                self.cmd_sort(text)
+            else:
+                error(f"Unknown command {cmd}. Type /help.")
+            return True
+        if cmd in QUIT:
+            return False
+        if cmd == "/help":
+            self.help()
+        elif cmd == "/sort":
+            self.cmd_sort(args)
+        elif cmd == "/settings":
+            self.show_settings()
+        elif cmd == "/set":
+            self.cmd_set(args)
+        elif cmd == "/output":
+            self.set_output(args) if args.strip() else info(f"Output: {self.s.output_path or 'not set yet'}")
+        elif cmd == "/home":
+            self.cmd_home(args)
+        elif cmd == "/alias":
+            self.cmd_alias(args)
+        elif cmd == "/review":
+            self.cmd_review(args)
+        elif cmd == "/stats":
+            self.cmd_stats()
+        elif cmd == "/reindex":
+            self.cmd_reindex()
+        elif cmd == "/restore":
+            self.cmd_restore(args)
+        elif cmd == "/undo":
+            self.cmd_undo()
+        elif cmd in PREVIEW_COMMANDS:
+            info("That works in the preview, after you pick a folder to sort.")
+        return True
 
 def main() -> None:
     if not exiftool_path():

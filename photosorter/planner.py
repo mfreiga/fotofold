@@ -5,15 +5,15 @@ executor.apply() copies files.
 """
 
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 
 from .geo import Place, Places, distance_km, folder_slug
-from .library import UNSORTED_DIR, Library, LibraryFile, LibraryTrip
+from .library import REVIEW_DIR, UNSORTED_DIR, Library, LibraryFile, LibraryTrip
 from .fingerprint import fingerprint_many
 from .scan import Item, scan
 from .settings import Settings
@@ -24,13 +24,16 @@ SAME_MAX = 6
 SIMILAR_MAX = 10
 # Two photos whose real capture times differ by more than this are never "the same photo".
 SAME_MAX_SECONDS = 2
+# An "event day" starts at 4 am, so a party that goes past midnight stays one event.
+EVENT_DAY_START_HOUR = 4
+CATEGORY_DIRS = {"screenshot": "screenshots", "messenger": "messenger"}
 
 Member = Item | LibraryFile
 
 
 @dataclass(eq=False)
 class Trip:
-    kind: str  # "trip" (own folder) or "daytrip" (folder inside the year)
+    kind: str  # "trip" (own folder), "daytrip" or "event" (both: folder inside the year)
     place: str
     start: date
     end: date
@@ -53,7 +56,7 @@ class Trip:
     def rel_dir(self, s: Settings) -> str:
         if self.existing_dir:
             return self.existing_dir
-        if self.kind == "daytrip" or s.trips_inside_year:
+        if self.kind != "trip" or s.trips_inside_year:
             return f"{self.start.year}/{self.name}"
         return self.name
 
@@ -69,8 +72,25 @@ def at_home(lat: float, lon: float, s: Settings) -> bool:
     return any(distance_km(lat, lon, h.lat, h.lon) <= h.radius_km for h in s.homes)
 
 
+def event_day(taken: datetime) -> date:
+    return (taken - timedelta(hours=EVENT_DAY_START_HOUR)).date()
+
+
+def own_category(m: Member, s: Settings) -> str:
+    """The file's category if it gets its own folder ("screenshot"/"messenger"), else ""."""
+    if m.category == "screenshot" and s.screenshots_folder:
+        return m.category
+    if m.category == "messenger" and s.messenger_folder:
+        return m.category
+    return ""
+
+
 def folder_for(m: Member, trip_dir: str | None, s: Settings) -> str:
-    """The folder a file belongs in: its trip if it has one, else its year, else _unsorted."""
+    """The folder a file belongs in: screenshots/messenger folder, its trip or event,
+    else its year, else _unsorted."""
+    category = own_category(m, s)
+    if category:
+        return f"{m.taken.year}/{CATEGORY_DIRS[category]}" if m.taken else UNSORTED_DIR
     if trip_dir:
         return f"{trip_dir}/videos" if m.kind == "video" and s.videos_separate_in_trips else trip_dir
     if m.taken is None:
@@ -83,12 +103,19 @@ def resort_dir(m: Member, trips: list[LibraryTrip], s: Settings) -> str:
     """Where a file from the review folder goes when restored.
 
     Same rules as a normal sort, using only the file's own date and GPS: taken away from
-    home during a sorted trip -> that trip's folder; otherwise its year (or _unsorted).
+    home during a sorted trip -> that trip's folder; at home on the day of a sorted event ->
+    that event's folder; otherwise its year (or _unsorted).
     """
     trip_dir = None
-    if m.taken and m.has_gps and not at_home(m.lat, m.lon, s):
-        day = m.taken.date()
-        trip_dir = next((t.rel_dir for t in trips if t.start <= day <= t.end), None)
+    if m.taken and m.has_gps and not own_category(m, s):
+        if at_home(m.lat, m.lon, s):
+            day = event_day(m.taken)
+            trip_dir = next((t.rel_dir for t in trips if t.kind == "event" and t.start == day), None)
+        else:
+            day = m.taken.date()
+            trip_dir = next(
+                (t.rel_dir for t in trips if t.kind != "event" and t.start <= day <= t.end), None
+            )
     return folder_for(m, trip_dir, s)
 
 
@@ -271,10 +298,40 @@ def _overlapping(trip_start: date, trip_end: date, existing: list[LibraryTrip]) 
     return None
 
 
+def _split_by_region(run: list[Item], places: list[Place], s: Settings) -> list[tuple[list[Item], list[Place]]]:
+    """Split one trip into several when you stayed trip_min_days or longer in two or more
+    different regions (e.g. Mallorca, then Barcelona). A road trip that moves every day
+    has no long stay anywhere and stays one trip."""
+    keys = [p.region or p.country for p in places]
+    segments: list[list[int]] = []  # [first index, last index + 1]
+    for i, key in enumerate(keys):
+        if segments and keys[segments[-1][0]] == key:
+            segments[-1][1] = i + 1
+        else:
+            segments.append([i, i + 1])
+
+    def days(a: int, b: int) -> int:
+        return (run[b - 1].taken.date() - run[a].taken.date()).days + 1
+
+    stays = [seg for seg in segments if days(*seg) >= s.trip_min_days]
+    if len(stays) < 2:
+        return [(run, places)]
+    cuts = [seg[0] for seg in stays[1:]]
+    pieces, prev = [], 0
+    for cut in cuts:
+        pieces.append((run[prev:cut], places[prev:cut]))
+        prev = cut
+    pieces.append((run[prev:], places[prev:]))
+    return pieces
+
+
 def find_trips(
     items: list[Item], s: Settings, places: Places, existing: list[LibraryTrip]
 ) -> list[Trip]:
-    located = sorted((it for it in items if it.taken and it.has_gps), key=lambda it: it.taken)
+    existing = [t for t in existing if t.kind != "event"]
+    located = sorted(
+        (it for it in items if it.taken and it.has_gps and not own_category(it, s)), key=lambda it: it.taken
+    )
     runs: list[list[Item]] = []
     current: list[Item] = []
     max_gap = timedelta(days=s.trip_max_gap_days)
@@ -296,20 +353,39 @@ def find_trips(
         if old:
             trips.append(Trip(old.kind, old.place, start, end, run, existing_dir=old.rel_dir))
             continue
-        days = (end - start).days + 1
-        if days >= s.trip_min_days:
-            kind = "trip"
-        elif len(run) >= s.day_trip_min_photos:
-            kind = "daytrip"
-        else:
-            continue  # short outing with few photos: stays in the year folder
-        place = _trip_place(places.lookup([(it.lat, it.lon) for it in run]), s.place_aliases)
-        trips.append(Trip(kind, place, start, end, run))
-
-    for i, t in enumerate(sorted(trips, key=lambda t: t.start), 1):
-        t.number = i
-    trips.sort(key=lambda t: t.number)
+        run_places = places.lookup([(it.lat, it.lon) for it in run])
+        pieces = _split_by_region(run, run_places, s) if s.split_trips_by_region else [(run, run_places)]
+        for piece, piece_places in pieces:
+            start, end = piece[0].taken.date(), piece[-1].taken.date()
+            days = (end - start).days + 1
+            if days >= s.trip_min_days:
+                kind = "trip"
+            elif len(piece) >= s.day_trip_min_photos:
+                kind = "daytrip"
+            else:
+                continue  # short outing with few photos: stays in the year folder
+            trips.append(Trip(kind, _trip_place(piece_places, s.place_aliases), start, end, piece))
     return trips
+
+
+def find_events(items: list[Item], s: Settings, existing: list[LibraryTrip]) -> list[Trip]:
+    """Days at home with many photos (a birthday, a party) get a folder inside the year.
+    More photos from an event that was already sorted join its folder."""
+    if s.event_min_photos <= 0:
+        return []
+    old_events = {t.start: t for t in existing if t.kind == "event"}
+    by_day: dict[date, list[Item]] = defaultdict(list)
+    for it in items:
+        if it.taken and it.has_gps and not own_category(it, s) and at_home(it.lat, it.lon, s):
+            by_day[event_day(it.taken)].append(it)
+    events = []
+    for day, day_items in sorted(by_day.items()):
+        old = old_events.get(day)
+        if old:
+            events.append(Trip("event", old.place, day, day, day_items, existing_dir=old.rel_dir))
+        elif len(day_items) >= s.event_min_photos:
+            events.append(Trip("event", "event", day, day, day_items))
+    return events
 
 
 # ---------------------------------------------------------------- plan
@@ -317,7 +393,7 @@ def find_trips(
 
 def analyze(source: Path, lib: Library, progress=None) -> tuple[list[Item], int]:
     """Scan the folder and fingerprint every file (reusing fingerprints from earlier scans)."""
-    result = scan(source, exclude=lib.root.resolve(), progress=progress)
+    result = scan(source, exclude=[lib.root], progress=progress)
     need: list[Item] = []
     for it in result.items:
         cached = lib.cached_fingerprint(it.path, it.size, it.mtime_ns)
@@ -333,6 +409,53 @@ def analyze(source: Path, lib: Library, progress=None) -> tuple[list[Item], int]
     return result.items, result.ignored_files
 
 
+def reindex(lib: Library, s: Settings, progress=None) -> dict:
+    """Add files that are already in the output folder but not in the index (sorted by hand
+    or before this tool), so new dumps are checked against them. Their folders that look
+    like trips or events are remembered too, so new photos from them join those folders."""
+    lib.prune_missing()
+    root = lib.root
+    result = scan(root, exclude=[root / REVIEW_DIR], progress=progress)
+    known = lib.known_paths()
+    new = [it for it in result.items if it.path.relative_to(root).as_posix() not in known]
+    fps = fingerprint_many([it.path for it in new], progress)
+    for it, fp in zip(new, fps):
+        _set_fingerprint(it, fp)
+        lib.add_file(it.path.relative_to(root).as_posix(), "sorted", it, [c.name for c in it.companions], None)
+    lib.db.commit()
+
+    # Remember folders that look like trips or events (by their photos' dates and places).
+    have = {t.rel_dir for t in lib.trips()}
+    folders: dict[str, list[LibraryFile]] = defaultdict(list)
+    skip = {"videos", *CATEGORY_DIRS.values()}
+    for f in lib.sorted_files():
+        parts = f.rel_path.split("/")
+        if len(parts) >= 2 and not parts[0].isdigit() and not parts[0].startswith("_"):
+            folders[parts[0]].append(f)
+        elif len(parts) >= 3 and parts[0].isdigit() and parts[1] not in skip:
+            folders[f"{parts[0]}/{parts[1]}"].append(f)
+    added_trips = 0
+    for rel_dir, files in folders.items():
+        dated = [f for f in files if f.taken]
+        located = [f for f in dated if f.has_gps]
+        if rel_dir in have or not located:
+            continue
+        home = sum(at_home(f.lat, f.lon, s) for f in located)
+        name = rel_dir.split("/")[-1]
+        if home * 2 > len(located):
+            day = Counter(event_day(f.taken) for f in located).most_common(1)[0][0]
+            lib.save_trip(rel_dir, name, day, day, "event", None)
+        else:
+            start = min(f.taken for f in dated).date()
+            end = max(f.taken for f in dated).date()
+            top_level = "/" not in rel_dir
+            kind = "trip" if top_level or (end - start).days + 1 >= s.trip_min_days else "daytrip"
+            lib.save_trip(rel_dir, name, start, end, kind, None)
+        added_trips += 1
+    lib.db.commit()
+    return {"added": len(new), "known": len(result.items) - len(new), "folders": added_trips}
+
+
 def _set_fingerprint(it: Item, fp: tuple) -> None:
     it.sha, it.phash, it.sharpness, it.aspect, w, h = fp
     if not it.width and w:
@@ -345,7 +468,11 @@ def build_plan(
     library = lib.sorted_files()
     known = {r[0] for r in lib.db.execute("SELECT sha FROM files WHERE sha IS NOT NULL")}
     to_sort, groups, skipped, already = find_duplicates(items, library, known, s)
-    trips = find_trips(to_sort, s, places, lib.trips())
+    lib_trips = lib.trips()
+    trips = find_trips(to_sort, s, places, lib_trips) + find_events(to_sort, s, lib_trips)
+    trips.sort(key=lambda t: t.start)
+    for i, t in enumerate(trips, 1):
+        t.number = i
     plan = Plan(source, s, to_sort, trips, groups, skipped, already, ignored)
     for t in trips:
         for it in t.items:

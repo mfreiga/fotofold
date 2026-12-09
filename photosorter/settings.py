@@ -37,9 +37,14 @@ class Settings:
     trip_min_days: int = 3
     trip_max_gap_days: int = 3
     day_trip_min_photos: int = 10
+    split_trips_by_region: bool = True
+    event_min_photos: int = 30
     trips_inside_year: bool = False
     videos_separate_in_year: bool = True
     videos_separate_in_trips: bool = False
+    screenshots_folder: bool = True
+    messenger_folder: bool = True
+    rename_by_date: bool = False
     skip_identical_copies: bool = True
     find_similar_shots: bool = True
     similar_shot_seconds: int = 10
@@ -56,9 +61,14 @@ DESCRIPTIONS = {
     "trip_min_days": "Days away in a row for a trip folder",
     "trip_max_gap_days": "Days without photos that split a trip",
     "day_trip_min_photos": "Photos for a short trip to get a folder in the year",
+    "split_trips_by_region": "Split a trip when you stayed trip_min_days in two regions",
+    "event_min_photos": "Photos in one day at home for an event folder (0 = off)",
     "trips_inside_year": "Trip folders inside the year folder",
     "videos_separate_in_year": "Videos in a 'videos' folder inside the year",
     "videos_separate_in_trips": "Videos in a 'videos' folder inside trips",
+    "screenshots_folder": "Screenshots in a 'screenshots' folder inside the year",
+    "messenger_folder": "WhatsApp/Telegram/Signal files in a 'messenger' folder",
+    "rename_by_date": "Rename files to their date (2025-07-14_15-32-10.jpg)",
     "skip_identical_copies": "Skip exact copies of the same file",
     "find_similar_shots": "Group burst shots for review too",
     "similar_shot_seconds": "Max seconds between burst shots",

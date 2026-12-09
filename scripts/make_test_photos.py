@@ -25,6 +25,7 @@ SALZBURG = (47.8095, 13.0550)
 NUREMBERG = (49.4521, 11.0767)
 CAIRO = (30.0444, 31.2357)
 ROME, VATICAN = (41.9028, 12.4964), (41.9029, 12.4534)
+BARCELONA = (41.3874, 2.1686)
 
 
 def scene(seed: int, w: int = 1200, h: int = 900) -> Image.Image:
@@ -106,6 +107,15 @@ def main(out: Path) -> None:
         im.resize((800, 600)).save(out / "IMG-20250715-WA0003.jpg", quality=55)
     # A WhatsApp photo that is not a duplicate
     scene(next(seed)).save(out / "IMG-20250901-WA0001.jpg", quality=70)
+    # Barcelona right after Mallorca, 19-21 July 2025 -> its own trip
+    for i in range(9):
+        photo(f"IMG_{nxt():04d}.JPG", datetime(2025, 7, 19, 9) + timedelta(hours=7 * i), BARCELONA)
+    # A party at home on 14 June 2025, from 18:00 until after midnight (32 photos) -> event
+    for i in range(32):
+        photo(f"IMG_{nxt():04d}.JPG", datetime(2025, 6, 14, 18) + timedelta(minutes=16 * i), MUNICH, jitter=0.002)
+    # Screenshots: one named by the Mac, one iPhone screenshot only marked inside the file
+    scene(next(seed)).save(out / "Screenshot 2025-03-01 at 10.00.00.png")
+    scene(next(seed)).save(out / "IMG_8001.PNG")
     # No date anywhere
     scene(next(seed)).save(out / "funny_meme.png")
     (out / "notes.txt").write_text("not a photo")
@@ -122,6 +132,8 @@ def main(out: Path) -> None:
     (out / "backup").mkdir(exist_ok=True)
     for i in (1, 2, 3):
         shutil.copy2(out / f"IMG_{i:04d}.JPG", out / "backup" / f"IMG_{i:04d}.JPG")
+
+    _tag(out / "IMG_8001.PNG", ["-UserComment=Screenshot", "-DateTimeOriginal=2025:04:02 09:00:00"])
 
     # Live Photo in Palma: HEIC + 2 s MOV with the same name
     heic = out / "IMG_9001.HEIC"

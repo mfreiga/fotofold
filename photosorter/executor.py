@@ -77,7 +77,7 @@ def apply(plan: Plan, lib: Library, progress: Progress | None = None) -> dict:
         dst_dir = root / rel_dir
         dst_dir.mkdir(parents=True, exist_ok=True)
         files = [item.path, *item.companions]
-        targets, already = _targets(dst_dir, files)
+        targets, already = _targets(dst_dir, files, date_names(item, plan.settings))
         for src, dst in zip(files, targets):
             if not already:
                 clone_or_copy(src, dst)
@@ -130,6 +130,7 @@ def apply(plan: Plan, lib: Library, progress: Progress | None = None) -> dict:
         "copied": len(plan.items),
         "trips": len([t for t in plan.trips if t.kind == "trip"]),
         "day_trips": len([t for t in plan.trips if t.kind == "daytrip"]),
+        "events": len([t for t in plan.trips if t.kind == "event"]),
         "review_groups": len(plan.groups),
         "in_review": plan.extras_count(),
         "identical_skipped": plan.identical_skipped,
@@ -137,6 +138,14 @@ def apply(plan: Plan, lib: Library, progress: Progress | None = None) -> dict:
     lib.finish_run(run, summary)
     refresh_overview(lib)
     return summary
+
+
+def date_names(item: Item, s: Settings) -> list[str] | None:
+    """New file names like 2025-07-14_15-32-10.jpg when rename_by_date is on (and the date is known)."""
+    if not (s.rename_by_date and item.taken):
+        return None
+    stem = item.taken.strftime("%Y-%m-%d_%H-%M-%S")
+    return [stem + f.suffix.lower() for f in (item.path, *item.companions)]
 
 
 def _tile(path: Path, m: Item | LibraryFile, kept: bool, folder: str) -> Tile:
@@ -160,38 +169,77 @@ def refresh_overview(lib: Library) -> Path | None:
     return write_overview(review_root, groups)
 
 
+def _sort_review_file(lib: Library, f: LibraryFile, trips, s: Settings) -> bool:
+    root = lib.root
+    target_dir = root / resort_dir(f, trips, s)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    src = root / f.rel_path
+    files = [p for p in (src, *(src.parent / c for c in f.companions)) if p.exists()]
+    if not files or files[0] != src:
+        return False
+    targets, _ = _targets(target_dir, files)
+    for old, new in zip(files, targets):
+        shutil.move(old, new)
+        # Keep /undo working: it should remove the file where it lives now.
+        lib.db.execute("UPDATE actions SET dst=? WHERE dst=?", (str(new), str(old)))
+    lib.move_file(f.id, _rel(root, targets[0]), "sorted", [t.name for t in targets[1:]])
+    lib.db.commit()  # after every file, so the index always matches the disk
+    return True
+
+
+def _close_group(lib: Library, g) -> None:
+    gdir = lib.root / g["rel_dir"]
+    (gdir / "compare.jpg").unlink(missing_ok=True)
+    _remove_if_empty(gdir)
+    lib.close_group(g["id"])
+    lib.db.commit()
+
+
 def restore(lib: Library, number: int | None, s: Settings) -> int:
     """Sort the files left in one review group (or all, if number is None) into the folders
     they belong in, using each file's own date and GPS. Returns how many files were sorted."""
-    root = lib.root
     trips = lib.trips()
     moved = 0
     for g in lib.open_groups():
         if number is not None and g["id"] != number:
             continue
         for f in lib.group_files(g["rel_dir"]):
-            target_dir = root / resort_dir(f, trips, s)
-            target_dir.mkdir(parents=True, exist_ok=True)
-            src = root / f.rel_path
-            files = [src, *(src.parent / c for c in f.companions)]
-            files = [p for p in files if p.exists()]
-            if not files or files[0] != src:
-                continue
-            targets, _ = _targets(target_dir, files)
-            for old, new in zip(files, targets):
-                shutil.move(old, new)
-                # Keep /undo working: it should remove the file where it lives now.
-                lib.db.execute("UPDATE actions SET dst=? WHERE dst=?", (str(new), str(old)))
-            lib.move_file(f.id, _rel(root, targets[0]), "sorted", [t.name for t in targets[1:]])
-            lib.db.commit()  # after every file, so the index always matches the disk
-            moved += 1
-        gdir = root / g["rel_dir"]
-        (gdir / "compare.jpg").unlink(missing_ok=True)
-        _remove_if_empty(gdir)
-        lib.close_group(g["id"])
-    lib.db.commit()
+            moved += _sort_review_file(lib, f, trips, s)
+        _close_group(lib, g)
     refresh_overview(lib)
     return moved
+
+
+def move_to_trash(lib: Library, f: LibraryFile) -> None:
+    """Move a file (and its Live Photo video) to the macOS Trash and forget it."""
+    from send2trash import send2trash
+
+    src = lib.root / f.rel_path
+    for p in (src, *(src.parent / c for c in f.companions)):
+        if p.exists():
+            send2trash(str(p))
+    lib.delete_file(f.id)
+    lib.db.commit()
+
+
+def finish_group(lib: Library, g, trash: list[LibraryFile], trash_keeper: bool, s: Settings) -> tuple[int, int]:
+    """Terminal review: move the chosen files to the Trash, sort the rest of the group.
+    Returns (moved to Trash, sorted)."""
+    trashed = 0
+    if trash_keeper:
+        keeper = lib.file_by_path(g["keeper"])
+        if keeper:
+            move_to_trash(lib, keeper)
+            trashed += 1
+    trash_ids = {f.id for f in trash}
+    for f in trash:
+        move_to_trash(lib, f)
+        trashed += 1
+    trips = lib.trips()
+    kept = sum(_sort_review_file(lib, f, trips, s) for f in lib.group_files(g["rel_dir"]) if f.id not in trash_ids)
+    _close_group(lib, g)
+    refresh_overview(lib)
+    return trashed, kept
 
 
 def undo_last(lib: Library) -> dict | None:
