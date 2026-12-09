@@ -3,6 +3,8 @@
 It remembers every file the tool sorted (so later dumps are checked against them for
 duplicates), the trips it made (so more photos from the same trip join the same folder),
 the duplicate groups waiting for review, and every copy/move of each run (for /undo).
+A sort is written down as a list of jobs before anything is copied, so a sort that stops
+partway (full drive, unplugged drive, Ctrl-C) can be resumed or undone.
 """
 
 import json
@@ -36,10 +38,16 @@ CREATE TABLE IF NOT EXISTS groups (
     restore_dir TEXT, run_id INTEGER, open INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS runs (
-    id INTEGER PRIMARY KEY, started TEXT, source TEXT, summary TEXT, undone INTEGER DEFAULT 0
+    id INTEGER PRIMARY KEY, started TEXT, source TEXT, summary TEXT, undone INTEGER DEFAULT 0,
+    plan TEXT,                         -- planned summary, set while a sort is being carried out
+    kind TEXT NOT NULL DEFAULT 'sort'  -- 'sort', or 'edit' for /rename, /merge, /split
 );
 CREATE TABLE IF NOT EXISTS actions (
     run_id INTEGER, seq INTEGER, op TEXT, src TEXT, dst TEXT, file_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    run_id INTEGER, seq INTEGER, op TEXT, data TEXT, done INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (run_id, seq)
 );
 CREATE TABLE IF NOT EXISTS cache (
     path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER,
@@ -102,6 +110,12 @@ class Library:
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(files)")}
         if "category" not in cols:
             self.db.execute("ALTER TABLE files ADD COLUMN category TEXT NOT NULL DEFAULT ''")
+        # ... and index files made before 0.2.1 lack these.
+        run_cols = {r["name"] for r in self.db.execute("PRAGMA table_info(runs)")}
+        if "plan" not in run_cols:
+            self.db.execute("ALTER TABLE runs ADD COLUMN plan TEXT")
+        if "kind" not in run_cols:
+            self.db.execute("ALTER TABLE runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'sort'")
         self.db.commit()
 
     def close(self) -> None:
@@ -252,7 +266,7 @@ class Library:
             row = by_year.setdefault(r["y"], {"photo": 0, "video": 0, "bytes": 0, "trip": 0, "daytrip": 0, "event": 0})
             row[r["kind"]] = row.get(r["kind"], 0) + r["n"]
         review = q("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files WHERE status='review'").fetchone()
-        last = q("SELECT started, source FROM runs WHERE undone=0 ORDER BY id DESC LIMIT 1").fetchone()
+        last = q("SELECT started, source FROM runs WHERE undone=0 AND kind='sort' ORDER BY id DESC LIMIT 1").fetchone()
         return {
             "by_year": by_year,
             "categories": dict(q("SELECT category, COUNT(*) FROM files WHERE status='sorted' AND category != ''"
@@ -265,16 +279,52 @@ class Library:
 
     # ---- runs and undo ----
 
-    def start_run(self, source: str) -> int:
+    def start_run(self, source: str, kind: str = "sort", plan: dict | None = None) -> int:
+        """Record a new run. Not committed yet: the caller commits once the run is fully written down."""
         cur = self.db.execute(
-            "INSERT INTO runs (started, source) VALUES (?, ?)", (datetime.now().isoformat(timespec="seconds"), source)
+            "INSERT INTO runs (started, source, kind, plan) VALUES (?, ?, ?, ?)",
+            (datetime.now().isoformat(timespec="seconds"), source, kind, json.dumps(plan) if plan is not None else None),
         )
-        self.db.commit()
         return cur.lastrowid
 
     def finish_run(self, run_id: int, summary: dict) -> None:
         self.db.execute("UPDATE runs SET summary=? WHERE id=?", (json.dumps(summary), run_id))
+        self.db.execute("DELETE FROM jobs WHERE run_id=?", (run_id,))
         self.db.commit()
+
+    def unfinished_run(self) -> sqlite3.Row | None:
+        """A sort that was written down but stopped before it finished."""
+        return self.db.execute(
+            "SELECT * FROM runs WHERE undone=0 AND plan IS NOT NULL AND summary IS NULL ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+
+    # ---- jobs of a sort (for resuming) ----
+
+    def add_jobs(self, run_id: int, jobs: list[tuple[str, dict]]) -> None:
+        self.db.executemany(
+            "INSERT INTO jobs (run_id, seq, op, data) VALUES (?,?,?,?)",
+            [(run_id, i, op, json.dumps(data)) for i, (op, data) in enumerate(jobs, 1)],
+        )
+
+    def jobs(self, run_id: int, done: bool | None = False) -> list[tuple[int, str, dict]]:
+        """(seq, op, data) of a run's jobs in order; done=None returns all of them."""
+        sql = "SELECT seq, op, data FROM jobs WHERE run_id=?" + ("" if done is None else " AND done=?")
+        args = (run_id,) if done is None else (run_id, int(done))
+        return [(r["seq"], r["op"], json.loads(r["data"])) for r in self.db.execute(sql + " ORDER BY seq", args)]
+
+    def job_counts(self, run_id: int, files_only: bool = False) -> tuple[int, int]:
+        """(done, total) jobs of a run; files_only leaves out making the review groups."""
+        where = " AND op != 'group'" if files_only else ""
+        r = self.db.execute(
+            f"SELECT COALESCE(SUM(done), 0), COUNT(*) FROM jobs WHERE run_id=?{where}", (run_id,)
+        ).fetchone()
+        return r[0], r[1]
+
+    def mark_job_done(self, run_id: int, seq: int) -> None:
+        self.db.execute("UPDATE jobs SET done=1 WHERE run_id=? AND seq=?", (run_id, seq))
+
+    def next_action_seq(self, run_id: int) -> int:
+        return self.db.execute("SELECT COALESCE(MAX(seq), 0) FROM actions WHERE run_id=?", (run_id,)).fetchone()[0] + 1
 
     def log_action(self, run_id: int, seq: int, op: str, src: str, dst: str, file_id: int | None = None) -> None:
         self.db.execute("INSERT INTO actions VALUES (?,?,?,?,?,?)", (run_id, seq, op, src, dst, file_id))
@@ -289,5 +339,6 @@ class Library:
         self.db.execute("DELETE FROM files WHERE run_id=?", (run_id,))
         self.db.execute("DELETE FROM trips WHERE run_id=?", (run_id,))
         self.db.execute("DELETE FROM groups WHERE run_id=?", (run_id,))
+        self.db.execute("DELETE FROM jobs WHERE run_id=?", (run_id,))
         self.db.execute("UPDATE runs SET undone=1 WHERE id=?", (run_id,))
         self.db.commit()

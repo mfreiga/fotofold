@@ -19,9 +19,9 @@ from rich.text import Text
 
 from . import APP_NAME, __version__
 from . import settings as settings_mod
-from .executor import apply, finish_group, restore, undo_last
+from .executor import Stopped, apply, finish_group, restore, resume, undo_last
 from .geo import Places
-from .library import REVIEW_DIR, UNSORTED_DIR, Library
+from .library import INDEX_DIR, REVIEW_DIR, UNSORTED_DIR, Library
 from .planner import Plan, analyze, build_plan, own_category, reindex, resort_dir
 from .review import KIND_LABEL
 from .scan import Item, exiftool_path
@@ -40,13 +40,14 @@ COMMANDS = {
     "/alias": "List trip name aliases, /alias <place> = <name>, /alias remove <place>",
     "/review": "Go through duplicate groups: keep or delete (to the Trash). /review page opens the overview",
     "/restore": "Sort what's left in a review group into the right folders: /restore <number|all>",
+    "/resume": "Finish a sort that stopped partway (drive full or unplugged, Ctrl-C)",
     "/undo": "Undo the last sort (removes the copies it made)",
     "/stats": "Overview of your sorted library",
     "/reindex": "Add photos already in the output folder (sorted by hand) to the index",
     "/quit": "Leave",
 }
 # Commands that only make sense once the output folder is known.
-NEEDS_OUTPUT = {"/sort", "/review", "/stats", "/reindex", "/restore", "/undo"}
+NEEDS_OUTPUT = {"/sort", "/review", "/stats", "/reindex", "/restore", "/undo", "/resume"}
 PREVIEW_COMMANDS = {
     "/go": "Copy everything as shown",
     "/rename": "Rename a trip folder: /rename <number> <new name>",
@@ -225,7 +226,7 @@ class App:
         lines.add_column()
         lines.add_row("Output", str(self.s.output_path or "not set yet"))
         lines.add_row("Homes", homes)
-        if self.s.output_path and (self.s.output_path / ".photosorter").exists():
+        if self.has_library():
             n = self.lib.db.execute("SELECT COUNT(*) FROM files WHERE status='sorted'").fetchone()[0]
             g = len(self.lib.open_groups())
             lines.add_row("Library", f"{n:,} files sorted · {g} duplicate group{'s' if g != 1 else ''} to review")
@@ -238,6 +239,30 @@ class App:
         console.print()
         console.print(Panel(body, title=title, title_align="left", border_style=ACCENT, padding=(1, 2)))
         console.print("  Drag a folder in (or type its path) to sort it. [bold]/help[/] for commands, [bold]/quit[/] to leave.\n")
+        self.unfinished_note()
+
+    def has_library(self) -> bool:
+        return bool(self.s.output_path) and (self.s.output_path / INDEX_DIR).exists()
+
+    def unfinished(self):
+        """The sort that stopped partway, if there is one."""
+        return self.lib.unfinished_run() if self.has_library() else None
+
+    def unfinished_note(self) -> None:
+        run = self.unfinished()
+        if run is None:
+            return
+        done, total = self.lib.job_counts(run["id"], files_only=True)
+        console.print(f"  [yellow]![/] Your last sort didn't finish: {done:,} of {total:,} files copied "
+                      f"from {escape(run['source'])}.")
+        info(f"[bold {ACCENT}]/resume[/] finishes it, [bold {ACCENT}]/undo[/] removes what it copied.\n")
+
+    def blocked(self) -> bool:
+        """Keeps the library from changing while a sort is only half done."""
+        if self.unfinished() is None:
+            return False
+        error("Your last sort didn't finish yet. /resume finishes it, /undo removes what it copied.")
+        return True
 
     def help(self, preview: bool = False) -> None:
         t = Table.grid(padding=(0, 3))
@@ -502,21 +527,45 @@ class App:
         info("[dim]Sizes are file sizes; copies on the same drive share space, so the disk use can be lower.[/]")
 
     def cmd_reindex(self) -> None:
+        if self.blocked():
+            return
         info(f"Looking for files in {self.s.output_path} that aren't in the index yet…")
         with progress_bar() as update:
             r = reindex(self.lib, self.s, update)
         ok(f"Added {r['added']:,} file(s) ({r['known']:,} were already known), "
            f"recognised {r['folders']} trip/event folder(s).")
 
+    def cmd_resume(self) -> None:
+        run = self.unfinished()
+        if run is None:
+            info("Nothing to resume: your last sort finished.")
+            return
+        if not Path(run["source"]).exists():
+            error(f"Can't find {escape(run['source'])}. Plug in the drive with your photos and try again "
+                  "(or /undo to remove what this sort copied).")
+            return
+        try:
+            with progress_bar() as update:
+                summary = resume(self.lib, self.s, update)
+        except Stopped as e:
+            self.show_stopped(e)
+            return
+        self.show_done(summary)
+
     def cmd_undo(self) -> None:
         run = self.lib.last_run()
         if run is None:
             info("Nothing to undo.")
             return
-        n = self.lib.db.execute(
-            "SELECT COUNT(*) FROM actions WHERE run_id=? AND op='copy'", (run["id"],)
-        ).fetchone()[0]
-        info(f"The last sort ({run['started'].replace('T', ' ')}) copied {n} file(s) from {run['source']}.")
+        started = run["started"].replace("T", " ")
+        if run["plan"] is not None and run["summary"] is None:
+            done, total = self.lib.job_counts(run["id"], files_only=True)
+            info(f"The last sort ({started}) stopped after {done:,} of {total:,} files from {escape(run['source'])}.")
+        else:
+            n = self.lib.db.execute(
+                "SELECT COUNT(*) FROM actions WHERE run_id=? AND op='copy'", (run["id"],)
+            ).fetchone()[0]
+            info(f"The last sort ({started}) copied {n} file(s) from {escape(run['source'])}.")
         info("Undo deletes those copies and moves back anything it moved. Your original files are not touched.")
         if self.ask("  Undo it? [y/N] › ").strip().lower() not in ("y", "yes"):
             info("Kept as it is.")
@@ -529,6 +578,8 @@ class App:
     def cmd_sort(self, raw: str) -> None:
         if not raw.strip():
             error("Which folder? /sort <folder>, or just drag the folder in.")
+            return
+        if self.blocked():
             return
         source = parse_path(raw)
         if not source.is_dir():
@@ -568,8 +619,15 @@ class App:
                 continue
             cmd, _, args = text.partition(" ")
             if cmd == "/go":
-                with progress_bar() as update:
-                    summary = apply(plan, self.lib, update)
+                try:
+                    with progress_bar() as update:
+                        summary = apply(plan, self.lib, update)
+                except Stopped as e:
+                    self.show_stopped(e)
+                    return
+                except KeyboardInterrupt:
+                    info("Cancelled. Nothing was copied.")
+                    return
                 self.show_done(summary)
                 return
             if cmd == "/cancel" or cmd in QUIT:
@@ -691,9 +749,19 @@ class App:
         info(f"[bold {ACCENT}]/go[/] to copy · [bold {ACCENT}]/rename[/] <#> <name> · "
              f"[bold {ACCENT}]/set[/] <setting> <value> · [bold {ACCENT}]/cancel[/]")
 
+    def show_stopped(self, e: Stopped) -> None:
+        console.print()
+        error(f"Stopped after {e.done:,} of {e.total:,}: {escape(e.reason)}.")
+        info("Nothing is half-copied, and your originals are untouched.")
+        info(f"[bold {ACCENT}]/resume[/] carries on where it stopped, also after closing {APP_NAME}. "
+             f"[bold {ACCENT}]/undo[/] removes what it copied.")
+        console.print()
+
     def show_done(self, summary: dict) -> None:
         console.print()
         ok(f"Copied {summary['copied']:,} files into {self.s.output_path}")
+        if summary.get("missing"):
+            info(f"{summary['missing']} file(s) were no longer in the folder being sorted and were skipped.")
         if summary["trips"] or summary["day_trips"] or summary["events"]:
             info(f"{summary['trips']} trip(s), {summary['day_trips']} day trip(s), {summary['events']} event(s)")
         if summary["review_groups"]:
@@ -761,6 +829,8 @@ class App:
             self.cmd_restore(args)
         elif cmd == "/undo":
             self.cmd_undo()
+        elif cmd == "/resume":
+            self.cmd_resume()
         elif cmd in PREVIEW_COMMANDS:
             info("That works in the preview, after you pick a folder to sort.")
         return True
