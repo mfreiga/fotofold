@@ -5,7 +5,8 @@ A small tool I built for my own use, to sort my photos when I back them up.
 You give it a folder full of photos and videos, for example from your phone. It copies them into a tidy library: one folder per year, plus folders for trips, day trips and events. It works out where and when each photo was taken from the photo itself, and it runs fully offline. Your original files are only copied, never moved or changed.
 
 ```
-photos/
+DEC 2026/                    your photos, as they came off the phone (never changed)
+DEC 2026_folded/             the sorted copy, made next to it
   2025/                      photos taken at home that year
     videos/  screenshots/  messenger/
     salzburg_2025-08-02/     a day trip
@@ -55,9 +56,7 @@ Start it with:
 photosorter
 ```
 
-When it starts for the first time, Fotofold asks where the sorted photos should go (the default is `~/Pictures/photos`).
-
-Next, tell it where home is: photos taken at home go into the year folder instead of a trip. Add one or more homes:
+First, tell it where home is: photos taken at home go into the year folder instead of a trip. Add one or more homes:
 
 ```
 /home add Berlin
@@ -65,13 +64,17 @@ Next, tell it where home is: photos taken at home go into the year folder instea
 
 ## Using it
 
-1. Drag a folder into the terminal window (or type `/sort <folder>`). Fotofold scans it and shows a preview of where everything will go.
+1. Drag a folder into the terminal window (or type `/sort <folder>`). Fotofold scans it and shows a preview of where everything will go, with **From** (your folder) and **Into** (where the sorted copies go).
 2. Change trips in the preview if you like: `/rename 2 ibiza`, `/merge 2 3 spain` or `/split 2 2025-07-20`.
 3. Type `/go` to copy.
 
 Prefer clicking? `cd` into the folder with the photos, start `photosorter` there and type `/web` (or type `/web` in the preview). The preview opens in your browser, with your photos. Started somewhere without photos, `/web` shows your library instead: trips, duplicates and Undo. Ctrl-C in the terminal, or **Back to terminal** on the page, closes it. It runs only on your own computer.
 
-Sorting the same folder again later only copies what's new. New photos from a trip you already have join that trip's folder.
+**Where the copies go.** The first time, into a new folder next to the one you sort: `DEC 2026` → `DEC 2026_folded`. That's your library from then on. When you sort another folder later, Fotofold asks: a new `<folder>_folded` next to it, or add to your library? Adding means one archive: photos you already have are skipped, and new photos from a trip you already have join that trip's folder. Sorting the same folder again only copies what's new.
+
+**Combine sorted folders.** `/merge <folder>` adds everything in another `_folded` folder to your library: photos you already have are skipped, the rest join your years and trips, and trips keep their names. The other folder isn't changed; delete it yourself once you've checked. `/undo` takes the merge back.
+
+Starting Fotofold inside a `_folded` folder (or `/library <folder>`) opens that one as your library.
 
 | Command | What it does |
 |---|---|
@@ -80,6 +83,8 @@ Sorting the same folder again later only copies what's new. New photos from a tr
 | `/restore <n\|all>` | Sort what's left in a review group into the right folders |
 | `/trips` | List the trips in your library |
 | `/rename`, `/merge`, `/split` | Change trips, in the preview or afterwards |
+| `/merge <folder>` | Add another sorted folder to your library |
+| `/library [folder]` | Show your library, or switch to another sorted folder |
 | `/undo` | Undo the last sort or trip change |
 | `/resume` | Finish a sort that stopped partway |
 | `/web` | The preview or your library in your browser, with your photos |
@@ -95,7 +100,7 @@ See them with `/settings` and change them with `/set <name> <value>`, e.g. `/set
 
 | Setting | Default | What it does |
 |---|---|---|
-| `output_folder` | `~/Pictures/photos` | Where sorted photos go |
+| `output_folder` | none | Your library (set when you sort, or with `/library`) |
 | `trip_min_days` | 3 | Days away in a row for a trip folder |
 | `trip_max_gap_days` | 3 | Days without photos that end a trip |
 | `day_trip_min_photos` | 10 | Photos a shorter outing needs for its own folder inside the year |

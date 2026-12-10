@@ -41,6 +41,8 @@
                      background: var(--bg); color: var(--text); }
   input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; }
   .lead { margin: 4px 0 0; }
+  .route { display: grid; grid-template-columns: auto auto 1fr; gap: 4px 12px; align-items: baseline; margin: 0 0 10px; }
+  .route code { overflow-wrap: anywhere; }
   .dim { color: var(--dim); }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 11px; box-shadow: var(--shadow);
           padding: 12px 14px; margin-bottom: 10px; }
@@ -244,8 +246,12 @@ function renderPreview(main) {
   $("#subtitle").textContent = S.done ? "Copied" : S.stopped ? "Stopped" : "Preview · nothing is copied until you click Copy";
   if (S.done) return main.append(doneCard());
   if (S.stopped) return main.append(stoppedCard());
+  main.append(el("div", { class: "route" },
+    el("span", { class: "dim", text: "From" }), el("code", { text: p.source }), el("span"),
+    el("span", { class: "dim", text: "Into" }), el("code", { text: S.output }),
+    el("span", { class: "dim", text: S.have ? `your library, ${plural(S.have, "file")} already` : "a new folder" })));
   main.append(el("p", { class: "lead" },
-    `Found ${plural(p.photos, "photo")} and ${plural(p.videos, "video")} in `, el("code", { text: p.source }),
+    `Found ${plural(p.photos, "photo")} and ${plural(p.videos, "video")}`,
     p.ignored ? el("span", { class: "dim", text: ` (${n(p.ignored)} other files ignored)` }) : ""));
   tripSections(main, p.trips, "preview");
   if (p.years.length) {

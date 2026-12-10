@@ -32,7 +32,7 @@ from .library import REVIEW_DIR, UNSORTED_DIR, Library, LibraryFile
 from .planner import Plan, merge_trips, own_category, resort_dir, split_trip
 from .review import KIND_LABEL, _font  # importing review also teaches Pillow to read HEIC
 from .scan import Item
-from .settings import Settings
+from .settings import Settings, short_path
 
 THUMB = 240  # longest side of a thumbnail, in pixels
 BIG = 1600  # ... and of the large view
@@ -166,7 +166,9 @@ class WebSession:
 
     def refresh(self) -> None:
         """Work out what the page shows (main thread only: it reads the index)."""
-        snap: dict = {"app": APP_NAME, "version": __version__, "output": str(self.s.output_path), "mode": self.mode}
+        have = self.lib.db.execute("SELECT COUNT(*) FROM files WHERE status='sorted'").fetchone()[0]
+        snap: dict = {"app": APP_NAME, "version": __version__, "output": short_path(self.s.output_path),
+                      "have": have, "mode": self.mode}
         if self.summary is not None:
             snap["done"] = self.summary
         if self.stopped is not None:
@@ -201,7 +203,7 @@ class WebSession:
                 "thumbs": [self._thumb_id(it.path, it.kind) for it in items[:THUMBS_PER_CARD]],
             })
         return {
-            "source": str(plan.source), "photos": photos, "videos": videos, "ignored": plan.ignored_files,
+            "source": short_path(plan.source), "photos": photos, "videos": videos, "ignored": plan.ignored_files,
             "trips": trips, "years": years,
             "undated": sum(1 for it in plan.items if it.taken is None), "unsorted_dir": UNSORTED_DIR,
             "groups": len(plan.groups), "extras": plan.extras_count(), "review_dir": REVIEW_DIR,

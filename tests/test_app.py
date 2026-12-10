@@ -16,9 +16,10 @@ def run_app(tmp_path, text: str) -> subprocess.CompletedProcess:
 
 def test_app_starts_and_quits(tmp_path):
     out = tmp_path / "photos"
-    r = run_app(tmp_path, f"{out}\n/help\n/stats\n/trips\n/resume\n/quit\n")
+    r = run_app(tmp_path, f"/stats\n/library {out}\n/help\n/stats\n/trips\n/resume\n/quit\n")
     assert r.returncode == 0, r.stderr
     assert "Fotofold" in r.stdout and f"v{__version__}" in r.stdout
+    assert "none yet" in r.stdout and "No library yet" in r.stdout  # before /library
     assert "/merge" in r.stdout  # in /help
     assert "Nothing to resume" in r.stdout
     assert (out / ".photosorter" / "index.db").exists()

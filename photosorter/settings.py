@@ -50,7 +50,7 @@ class Settings:
 
 # Shown by /settings. Only these simple values can be changed with /set.
 DESCRIPTIONS = {
-    "output_folder": "Where sorted photos go",
+    "output_folder": "Your library: where sorted photos go (set when you sort, or with /library)",
     "trip_min_days": "Days away in a row for a trip folder",
     "trip_max_gap_days": "Days without photos that split a trip",
     "day_trip_min_photos": "Photos for a short trip to get a folder in the year",
@@ -66,6 +66,12 @@ DESCRIPTIONS = {
     "find_similar_shots": "Group burst shots for review too",
     "similar_shot_seconds": "Max seconds between burst shots",
 }
+
+
+def short_path(path: Path | str) -> str:
+    """A path with the home folder shown as ~."""
+    p, home = str(path), str(Path.home())
+    return "~" + p[len(home):] if p == home or p.startswith(home + os.sep) else p
 
 
 def load() -> Settings:

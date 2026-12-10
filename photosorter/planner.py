@@ -500,9 +500,9 @@ def find_events(items: list[Item], s: Settings, existing: list[LibraryTrip]) -> 
 # ---------------------------------------------------------------- plan
 
 
-def analyze(source: Path, lib: Library, progress=None) -> tuple[list[Item], int]:
+def analyze(source: Path, lib: Library, progress=None, exclude: list[Path] | None = None) -> tuple[list[Item], int]:
     """Scan the folder and fingerprint every file (reusing fingerprints from earlier scans)."""
-    result = scan(source, exclude=[lib.root], progress=progress)
+    result = scan(source, exclude=[lib.root, *(exclude or [])], progress=progress)
     need: list[Item] = []
     for it in result.items:
         cached = lib.cached_fingerprint(it.path, it.size, it.mtime_ns)
@@ -587,6 +587,28 @@ def build_plan(
     plan.taken_dirs = existing_dirs(lib.root)
     plan.assign_names()
     return plan
+
+
+def keep_folder_names(plan: Plan, other: Path) -> None:
+    """When the folder being sorted is another sorted folder (/merge <folder>): a new trip keeps
+    the folder name it had there (with your renames), if most of its photos come from one folder."""
+    for t in plan.trips:
+        if t.existing_dir or t.custom:
+            continue
+        found = Counter(_trip_folder(it.path.relative_to(other).parts) for it in t.items)
+        name, n = found.most_common(1)[0]
+        if name and n * 2 > len(t.items):
+            # Without its year or date: folder_name adds it back (salzburg_2025-08-02 stays as it is).
+            t.custom = re.sub(r"_(19|20)\d{2}(-\d{2}-\d{2})?$", "", name) or name
+
+
+def _trip_folder(parts: tuple[str, ...]) -> str | None:
+    """The trip, day trip or event folder a file sits in (mallorca_2025/…, 2025/salzburg_2025-08-02/…)."""
+    if len(parts) >= 2 and not parts[0][:1].isdigit() and not parts[0].startswith("_"):
+        return parts[0]
+    if len(parts) >= 3 and parts[0].isdigit() and parts[1] not in {"videos", *CATEGORY_DIRS.values()}:
+        return parts[1]
+    return None
 
 
 def existing_dirs(root: Path) -> set[str]:

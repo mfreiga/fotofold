@@ -3,6 +3,8 @@
 import os
 import re
 import shlex
+import shutil
+import sqlite3
 import subprocess
 import sys
 import webbrowser
@@ -24,11 +26,13 @@ from . import settings as settings_mod
 from .executor import Stopped, apply, finish_group, restore, resume, undo_last
 from .geo import Places
 from .library import INDEX_DIR, REVIEW_DIR, UNSORTED_DIR, Library
-from .planner import Plan, analyze, apply_edits, build_plan, merge_trips, own_category, parse_day, reindex, resort_dir, split_trip
+from .planner import (Plan, analyze, apply_edits, build_plan, keep_folder_names, merge_trips, own_category, parse_day,
+                      reindex, resort_dir, split_trip)
 from . import trips as trips_mod
 from .review import KIND_LABEL
-from .scan import PHOTO_EXT, VIDEO_EXT, Item, exiftool_path
+from .scan import PHOTO_EXT, VIDEO_EXT, Item, exiftool_path, is_library
 from .settings import Home, Settings
+from .settings import short_path as short
 from .webui import Preview, WebSession
 
 console = Console(highlight=False)
@@ -39,14 +43,15 @@ COMMANDS = {
     "/sort": "Sort a folder: /sort <folder> (or just paste or drag the folder in)",
     "/settings": "Show your settings",
     "/set": "Change a setting: /set <name> <value>",
-    "/output": "Change where sorted photos go: /output <folder>",
+    "/library": "Show your library (where sorted photos go), or switch to another: /library <folder>",
     "/home": "List homes, /home add <city> [radius km], /home remove <name>",
     "/alias": "List trip name aliases, /alias <place> = <name>, /alias remove <place>",
     "/review": "Go through duplicate groups: keep or delete (to the Trash). /review page opens the overview",
     "/restore": "Sort what's left in a review group into the right folders: /restore <number|all>",
     "/trips": "List the trips, day trips and events in your library",
     "/rename": "Rename a sorted trip: /rename <trip> <new name> (trip = its number in /trips or its folder name)",
-    "/merge": "Join two sorted trips: /merge <trip> <trip> [new name]",
+    "/merge": "Join two sorted trips: /merge <trip> <trip> [new name]. Or add a whole sorted folder "
+              "to your library: /merge <folder>",
     "/split": "Split a sorted trip: /split <trip> <date> [name] (photos from that date on get a new folder)",
     "/resume": "Finish a sort that stopped partway (drive full or unplugged, Ctrl-C)",
     "/undo": "Undo the last sort (removes the copies it made) or the last trip change",
@@ -56,9 +61,9 @@ COMMANDS = {
             "otherwise your library",
     "/quit": "Leave",
 }
-# Commands that only make sense once the output folder is known.
-NEEDS_OUTPUT = {"/sort", "/review", "/stats", "/reindex", "/restore", "/undo", "/resume",
-                "/trips", "/rename", "/merge", "/split", "/web"}
+# Commands that need a library (the folder sorted photos go to).
+NEEDS_LIBRARY = {"/review", "/stats", "/reindex", "/restore", "/undo", "/resume", "/trips", "/rename", "/merge", "/split"}
+FOLDED = "_folded"  # a sorted copy of "DEC 2026" goes into "DEC 2026_folded" next to it
 PREVIEW_COMMANDS = {
     "/go": "Copy everything as shown",
     "/web": "Show this preview in your browser, with your photos",
@@ -98,7 +103,7 @@ def _make_prompt():
                     if key.startswith(part):
                         yield Completion(key, start_position=-len(part))
                 return
-            for prefix in ("/sort ", "/output ", ""):
+            for prefix in ("/sort ", "/library ", "/merge ", ""):
                 if text.startswith(prefix) and (prefix or not is_command(text.split(" ")[0])):
                     sub = Document(text[len(prefix):])
                     yield from paths.get_completions(sub, complete_event)
@@ -121,7 +126,7 @@ class Quit(Exception):
 
 
 def is_command(word: str) -> bool:
-    return word in COMMANDS or word in PREVIEW_COMMANDS or word in ("/exit", "/q")
+    return word in COMMANDS or word in PREVIEW_COMMANDS or word in ("/exit", "/q", "/output")
 
 
 def parse_path(text: str) -> Path:
@@ -202,10 +207,18 @@ def _show_image(path: Path):
 def _has_media(root: Path) -> bool:
     """Whether a folder (or one inside it) has a photo or video. Stops at the first one."""
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        dirnames[:] = [d for d in dirnames if not d.startswith(".") and not is_library(Path(dirpath) / d)]
         if any(not f.startswith(".") and os.path.splitext(f)[1].lower() in PHOTO_EXT | VIDEO_EXT for f in filenames):
             return True
     return False
+
+
+def find_library(folder: Path) -> Path | None:
+    """The sorted folder this folder is in (or is), if any."""
+    for p in (folder, *folder.parents):
+        if is_library(p):
+            return p
+    return None
 
 
 def _count(items: list[Item]) -> tuple[int, int]:
@@ -222,6 +235,13 @@ class App:
         self.ask = _make_prompt()
         self._places: Places | None = None
         self._lib: Library | None = None
+        try:  # started inside a sorted folder: that's the library to use
+            here = find_library(Path.cwd().resolve())
+        except OSError:
+            here = None
+        if here and (not self.s.output_folder or here != self.s.output_path.resolve()):
+            self.s.output_folder = str(here)
+            settings_mod.save(self.s)
 
     # -- shared resources
 
@@ -249,12 +269,14 @@ class App:
         lines = Table.grid(padding=(0, 2))
         lines.add_column(style="dim")
         lines.add_column()
-        lines.add_row("Output", str(self.s.output_path or "not set yet"))
-        lines.add_row("Homes", homes)
         if self.has_library():
             n = self.lib.db.execute("SELECT COUNT(*) FROM files WHERE status='sorted'").fetchone()[0]
             g = len(self.lib.open_groups())
-            lines.add_row("Library", f"{n:,} files sorted · {g} duplicate group{'s' if g != 1 else ''} to review")
+            lines.add_row("Library", escape(short(self.s.output_path)))
+            lines.add_row("", f"{n:,} files sorted · {g} duplicate group{'s' if g != 1 else ''} to review")
+        else:
+            lines.add_row("Library", f"none yet: a folder you sort goes into a new <folder>{FOLDED} next to it")
+        lines.add_row("Homes", homes)
         title = Text.assemble(("▣ ", ACCENT), (APP_NAME, f"bold {ACCENT}"), (f"  v{__version__}", "dim"))
         body = Group(
             Text("Sorts photos into year and trip folders, and finds duplicates. Fully offline.", style="dim"),
@@ -316,30 +338,6 @@ class App:
 
     # -- commands
 
-    def ask_output(self) -> bool:
-        """First start: ask where sorted photos go. Commands that don't need that folder
-        (/home, /set, /settings, …) work here too. Returns False if the user quits."""
-        question = "  Where should the sorted photos go? (a folder; it will be created if needed)"
-        console.print(question)
-        default = str(Path("~/Pictures/photos").expanduser())
-        while not self.s.output_folder:
-            try:
-                answer = self.ask(f"  output [{default}] › ").strip()
-            except EOFError:
-                return False
-            cmd = answer.split(" ")[0]
-            if is_command(cmd):
-                if cmd in NEEDS_OUTPUT:
-                    error(f"{cmd} needs the output folder, so pick that first (Enter = the default).")
-                    continue
-                if not self.handle(answer):
-                    return False
-                if not self.s.output_folder:
-                    console.print(question)
-                continue
-            self.set_output(answer or default)
-        return True
-
     def set_output(self, raw: str) -> None:
         path = parse_path(raw).resolve()
         if path.exists() and not path.is_dir():
@@ -352,7 +350,16 @@ class App:
             return
         self.s.output_folder = str(path)
         settings_mod.save(self.s)
-        ok(f"Sorted photos will go to {path}")
+        ok(f"Your library is now {escape(short(path))}" + ("" if is_library(path) else " (empty so far)"))
+
+    def show_library(self) -> None:
+        if not self.s.output_folder:
+            info(f"No library yet. A folder you sort goes into a new <folder>{FOLDED} next to it.")
+            return
+        info(f"Your library: [bold]{escape(short(self.s.output_path))}[/]")
+        if self.has_library():
+            n = self.lib.db.execute("SELECT COUNT(*) FROM files WHERE status='sorted'").fetchone()[0]
+            info(f"[dim]{n:,} files sorted. /library <folder> switches to another one.[/]")
 
     def cmd_set(self, args: str) -> bool:
         parts = args.split(None, 1)
@@ -672,20 +679,27 @@ class App:
 
     def cmd_web(self, args: str) -> None:
         """/web: the preview of a folder in the browser (the one given, or the one Fotofold was
-        started in), or the library when that folder has no photos."""
+        started in), or the library when that folder has no photos or is a sorted folder."""
         if args.strip():
             self.cmd_sort(args, web=True)
             return
         here = Path.cwd().resolve()
-        out = self.s.output_path.resolve()
-        if self.unfinished() is not None:
+        inside = find_library(here)
+        out = self.s.output_path.resolve() if self.s.output_folder else None
+        if inside:
+            if inside != out:
+                self.set_output(str(inside))
+            info("Opening your library.")
+        elif out and self.unfinished() is not None:
             info("Your last sort didn't finish, so this opens your library.")
-        elif here in (Path.home().resolve(), Path(here.anchor)) or here == out or out in here.parents \
-                or here in out.parents:
-            info("Opening your library. [dim](To sort a folder: cd into it, start Fotofold there and type /web, "
-                 "or /web <folder>.)[/]")
-        elif not _has_media(here):
-            info(f"No photos in {escape(str(here))}, so this opens your library.")
+        elif here in (Path.home().resolve(), Path(here.anchor)) or (out and here in out.parents) \
+                or not _has_media(here):
+            if not out:
+                error(f"No photos in {escape(short(here))}, and no library yet. cd into the folder with your "
+                      "photos and start Fotofold there, or /web <folder>.")
+                return
+            info(f"Opening your library {escape(short(out))}. [dim](To sort a folder: cd into it, start "
+                 "Fotofold there and type /web, or /web <folder>.)[/]")
         else:
             self.cmd_sort(str(here), web=True)
             return
@@ -722,34 +736,157 @@ class App:
         self.show_preview(plan, items)
         return False
 
-    def cmd_sort(self, raw: str, web: bool = False) -> None:
+    def cmd_sort(self, raw: str, web: bool = False, merge: bool = False) -> bool:
+        """Scan a folder, show the preview, copy on /go. True if anything was copied (or started to)."""
         if not raw.strip():
             error("Which folder? /sort <folder>, or just drag the folder in.")
-            return
+            return False
         if self.blocked():
-            return
+            return False
         source = parse_path(raw)
         if not source.is_dir():
-            error(f"Not a folder: {source}")
-            return
+            error(f"Not a folder: {escape(str(source))}")
+            return False
         source = source.resolve()
-        out = self.s.output_path.resolve()
-        if source == out or out in source.parents:
-            error("That folder is inside your output folder. Pick the folder with the new photos.")
-            return
-        with progress_bar() as update:
-            items, ignored = analyze(source, self.lib, update)
-        if not items:
-            info(f"No photos or videos found in {source}.")
-            return
-        self.preview_loop(source, items, ignored, web)
+        inside = find_library(source)
+        if inside and not (merge and inside == source):
+            if inside == source:
+                error(f"{escape(short(source))} is already sorted. /library <folder> opens it, "
+                      "/merge <folder> adds it to your library.")
+            else:
+                error(f"That folder is inside the sorted folder {escape(short(inside))}. "
+                      "Pick the folder with the new photos.")
+            return False
+        if merge:
+            target, new = self.s.output_path.resolve(), False
+        else:
+            choice = self.choose_output(source)
+            if choice is None:
+                info("Cancelled. Nothing was copied.")
+                return False
+            target, new = choice
+        if target == source or target in source.parents:
+            error("The sorted copies can't go into the folder you're sorting, or a folder around it.")
+            return False
 
-    def preview_loop(self, source: Path, items: list[Item], ignored: int, web: bool = False) -> None:
+        previous = self.s.output_folder
+        self.s.output_folder = str(target)
+        try:
+            runs = self._runs()
+        except (OSError, sqlite3.Error) as e:
+            self._lib = None
+            self.s.output_folder = previous
+            error(f"Can't use {escape(short(target))}: {escape(str(e))}")
+            return False
+        try:
+            with progress_bar() as update:
+                items, ignored = analyze(source, self.lib, update, exclude=[source / REVIEW_DIR] if merge else None)
+            if not items:
+                info(f"No photos or videos found in {escape(short(source))}.")
+                return False
+            self.preview_loop(source, items, ignored, web, merge)
+        finally:
+            copied = self._runs() != runs
+            if copied:
+                settings_mod.save(self.s)  # the library this went into is your library now
+            else:
+                self.s.output_folder = previous
+                if new:
+                    self._remove_unused(target)
+        return copied
+
+    def _runs(self) -> int:
+        return self.lib.db.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+
+    def _remove_unused(self, folder: Path) -> None:
+        """Takes a sorted folder made for this sort away again when nothing was copied into it."""
+        if self._lib is not None:
+            self._lib.close()
+            self._lib = None
+        try:
+            if {p.name for p in folder.iterdir()} <= {INDEX_DIR, ".DS_Store"}:
+                shutil.rmtree(folder)
+        except OSError:
+            pass
+
+    def choose_output(self, source: Path) -> tuple[Path, bool] | None:
+        """Where the sorted copies go: a new <folder>_folded next to the folder, or your library.
+        Asks only when both are possible. Returns (folder, made new), or None when cancelled."""
+        nxt = source.parent / f"{source.name}{FOLDED}"
+        n = 2
+        while nxt.exists() and not is_library(nxt) and any(nxt.iterdir()):
+            nxt, n = source.parent / f"{source.name}{FOLDED}_{n}", n + 1
+        current = self.s.output_path.resolve() if self.has_library() else None
+        if current is None or current == nxt:
+            return nxt, not nxt.exists()
+        here_before = self.lib.db.execute("SELECT 1 FROM runs WHERE source=? LIMIT 1", (str(source),)).fetchone()
+        default = "2" if here_before else "1"
+        console.print()
+        info(f"From  [bold]{escape(short(source))}[/]")
+        info("Where should the sorted copies go?")
+        info(f"  [bold]1[/]  {escape(short(nxt))}  "
+             f"[dim]({'sorted from this folder before' if is_library(nxt) else 'a new folder next to it'})[/]")
+        info(f"  [bold]2[/]  {escape(short(current))}  "
+             f"[dim](your library{', sorted from this folder before' if here_before else ''})[/]")
+        info("[dim]Or type another folder. /cancel to stop.[/]")
+        while True:
+            try:
+                answer = self.ask(f"  into [{default}] › ").strip() or default
+            except (EOFError, KeyboardInterrupt):
+                return None
+            if answer in QUIT:
+                raise Quit
+            if answer == "/cancel":
+                return None
+            if answer == "1":
+                return nxt, not nxt.exists()
+            if answer == "2":
+                return current, False
+            path = parse_path(answer)
+            if path.exists() and not path.is_dir():
+                error(f"{escape(str(path))} is a file, not a folder.")
+                continue
+            path = path.resolve()
+            return path, not path.exists()
+
+    def cmd_merge_library(self, raw: str) -> None:
+        """/merge <folder>: add everything in another sorted folder to your library."""
+        other = parse_path(raw).resolve()
+        if not is_library(other):
+            error(f"{escape(short(other))} isn't a sorted folder (there's no {INDEX_DIR} inside). "
+                  "To sort new photos, drag the folder in.")
+            return
+        current = self.s.output_path.resolve()
+        if other == current:
+            error("That's your library already. /library <folder> switches to another one first.")
+            return
+        if other in current.parents or current in other.parents:
+            error("One of these folders is inside the other, so they can't be merged.")
+            return
+        waiting = sqlite3.connect((other / INDEX_DIR / "index.db").as_uri() + "?mode=ro", uri=True)
+        try:
+            groups = waiting.execute("SELECT COUNT(*) FROM groups WHERE open=1").fetchone()[0]
+        finally:
+            waiting.close()
+        info(f"This adds everything sorted in {escape(short(other))} to your library {escape(short(current))}.")
+        info("[dim]Photos you already have are skipped; the rest join your years and trips, and new trips keep "
+             "their folder names. Nothing in the other folder is changed.[/]")
+        if groups:
+            info(f"[yellow]{groups} duplicate group(s) still waiting in its {REVIEW_DIR}/ are left out.[/] "
+                 f"[dim]Open it with /library and /review them first if you want them.[/]")
+        if self.cmd_sort(str(other), merge=True):
+            info(f"[dim]{escape(short(other))} is still there, unchanged. Once you've checked your library, "
+                 "you can delete it yourself.[/]")
+
+    def preview_loop(self, source: Path, items: list[Item], ignored: int, web: bool = False,
+                     merge: bool = False) -> None:
         # /rename, /merge and /split typed here, replayed when a setting change makes the plan again.
         edits: list[tuple] = []
 
         def make_plan() -> Plan:
             p = build_plan(source, items, ignored, self.lib, self.s, self.places)
+            if merge:
+                keep_folder_names(p, source)
             dropped = apply_edits(p, edits, self.places)
             p.assign_names()
             if dropped:
@@ -882,6 +1019,11 @@ class App:
     def show_preview(self, plan: Plan, scanned: list[Item]) -> None:
         s = plan.settings
         photos, videos = _count(scanned)
+        have = self.lib.db.execute("SELECT COUNT(*) FROM files WHERE status='sorted'").fetchone()[0]
+        console.print()
+        info(f"From  [bold]{escape(short(plan.source))}[/]")
+        info(f"Into  [bold]{escape(short(self.s.output_path))}[/]  "
+             f"[dim]({f'your library, {have:,} files already' if have else 'a new folder'})[/]")
         console.print()
         head = f"Found [bold]{photos:,}[/] photos and [bold]{videos:,}[/] videos"
         if plan.ignored_files:
@@ -952,7 +1094,8 @@ class App:
             info(f"Identical copies skipped: [bold]{plan.identical_skipped}[/] [dim](exact same file{extra})[/]")
         if s.rename_by_date:
             info("Files get renamed to their date, like 2025-07-14_15-32-10.jpg [dim](rename_by_date is on)[/]")
-        info(f"[bold]{len(plan.items):,}[/] files will be copied to {s.output_path}. Your originals stay untouched.")
+        info(f"[bold]{len(plan.items):,}[/] files will be copied into {escape(short(self.s.output_path))}. "
+             "Your originals stay untouched.")
         console.print()
         info(f"[bold {ACCENT}]/go[/] to copy · [bold {ACCENT}]/web[/] to see it with your photos · "
              f"[bold {ACCENT}]/rename[/] <#> <name> · [bold {ACCENT}]/merge[/] <#> <#> · "
@@ -968,7 +1111,7 @@ class App:
 
     def show_done(self, summary: dict) -> None:
         console.print()
-        ok(f"Copied {summary['copied']:,} files into {self.s.output_path}")
+        ok(f"Copied {summary['copied']:,} files into {escape(short(self.s.output_path))}")
         if summary.get("missing"):
             info(f"{summary['missing']} file(s) were no longer in the folder being sorted and were skipped.")
         if summary["trips"] or summary["day_trips"] or summary["events"]:
@@ -989,8 +1132,6 @@ class App:
         info("Bye!")
 
     def loop(self, argv: list[str]) -> None:
-        if not self.s.output_folder and not self.ask_output():
-            return
         if argv:
             self.cmd_sort(" ".join(argv))
         while True:
@@ -1014,6 +1155,9 @@ class App:
             return True
         if cmd in QUIT:
             return False
+        if cmd in NEEDS_LIBRARY and not self.s.output_folder:
+            error("No library yet. Sort a folder first, or open a sorted one with /library <folder>.")
+            return True
         if cmd == "/help":
             self.help()
         elif cmd == "/sort":
@@ -1022,8 +1166,8 @@ class App:
             self.show_settings()
         elif cmd == "/set":
             self.cmd_set(args)
-        elif cmd == "/output":
-            self.set_output(args) if args.strip() else info(f"Output: {self.s.output_path or 'not set yet'}")
+        elif cmd in ("/library", "/output"):
+            self.set_output(args) if args.strip() else self.show_library()
         elif cmd == "/home":
             self.cmd_home(args)
         elif cmd == "/alias":
@@ -1042,6 +1186,8 @@ class App:
             self.cmd_resume()
         elif cmd == "/trips":
             self.cmd_trips()
+        elif cmd == "/merge" and args.strip() and parse_path(args).is_dir():
+            self.cmd_merge_library(args)
         elif cmd in ("/rename", "/merge", "/split"):
             self.cmd_trip_edit(cmd, args)
         elif cmd == "/web":

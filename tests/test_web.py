@@ -237,7 +237,7 @@ def test_web_command_picks_preview_or_library(dump, sorter, monkeypatch, tmp_pat
     app = App()
     app.s.output_folder = str(srt.out)
     app._places = srt.places
-    app.ask = lambda label: "/cancel"
+    app.ask = lambda label: "2" if "into" in label else "/cancel"  # into your library, then cancel
 
     monkeypatch.chdir(dump)
     app.handle("/web")

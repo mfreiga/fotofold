@@ -68,12 +68,19 @@ def exiftool_path() -> str | None:
     return shutil.which("exiftool")
 
 
+def is_library(folder: Path) -> bool:
+    """A folder Fotofold sorted into (it has the .photosorter index, library.INDEX_DIR)."""
+    return (folder / ".photosorter" / "index.db").is_file()
+
+
 def collect_files(root: Path, exclude: list[Path] | None = None) -> tuple[list[Path], int]:
+    """Photos and videos in root. Hidden folders and sorted folders inside it are skipped."""
     skip = {p.resolve() for p in exclude or []}
     media, ignored = [], 0
     for dirpath, dirnames, filenames in os.walk(root):
         d = Path(dirpath)
-        dirnames[:] = [n for n in dirnames if not n.startswith(".") and (d / n).resolve() not in skip]
+        dirnames[:] = [n for n in dirnames
+                       if not n.startswith(".") and (d / n).resolve() not in skip and not is_library(d / n)]
         for name in filenames:
             if name.startswith("."):
                 continue
