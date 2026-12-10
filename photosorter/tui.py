@@ -25,9 +25,9 @@ from . import APP_NAME, __version__
 from . import settings as settings_mod
 from .executor import Stopped, apply, finish_group, restore, resume, undo_last
 from .geo import Places
-from .library import INDEX_DIR, REVIEW_DIR, UNSORTED_DIR, Library
-from .planner import (Plan, analyze, apply_edits, build_plan, keep_folder_names, merge_trips, own_category, parse_day,
-                      reindex, resort_dir, split_trip)
+from .library import INDEX_DIR, REVIEW_DIR, UNSORTED_DIR, Library, read_not_trips
+from .planner import (Plan, analyze, apply_edits, build_plan, drop_trip, keep_folder_names, merge_trips, own_category,
+                      parse_day, reindex, resort_dir, split_trip)
 from . import trips as trips_mod
 from .review import KIND_LABEL
 from .scan import PHOTO_EXT, VIDEO_EXT, Item, exiftool_path, is_library
@@ -53,6 +53,7 @@ COMMANDS = {
     "/merge": "Join two sorted trips: /merge <trip> <trip> [new name]. Or add a whole sorted folder "
               "to your library: /merge <folder>",
     "/split": "Split a sorted trip: /split <trip> <date> [name] (photos from that date on get a new folder)",
+    "/untrip": "Not a trip: move a sorted trip's photos into its year folder: /untrip <trip>",
     "/resume": "Finish a sort that stopped partway (drive full or unplugged, Ctrl-C)",
     "/undo": "Undo the last sort (removes the copies it made) or the last trip change",
     "/stats": "Overview of your sorted library",
@@ -62,7 +63,8 @@ COMMANDS = {
     "/quit": "Leave",
 }
 # Commands that need a library (the folder sorted photos go to).
-NEEDS_LIBRARY = {"/review", "/stats", "/reindex", "/restore", "/undo", "/resume", "/trips", "/rename", "/merge", "/split"}
+NEEDS_LIBRARY = {"/review", "/stats", "/reindex", "/restore", "/undo", "/resume", "/trips", "/rename", "/merge", "/split",
+                 "/untrip"}
 FOLDED = "_folded"  # a sorted copy of "DEC 2026" goes into "DEC 2026_folded" next to it
 PREVIEW_COMMANDS = {
     "/go": "Copy everything as shown",
@@ -70,6 +72,7 @@ PREVIEW_COMMANDS = {
     "/rename": "Rename a trip folder: /rename <#> <new name>",
     "/merge": "Join two trips into one: /merge <#> <#> [new name]",
     "/split": "Split a trip: /split <#> <date> [name] (photos from that date on become a new trip)",
+    "/untrip": "Not a trip: its photos go into the year folder: /untrip <#>",
     "/cancel": "Stop without copying anything",
 }
 # Commands that only do something in the preview.
@@ -573,7 +576,8 @@ class App:
         if not rows:
             info("No trips, day trips or events in your library yet.")
             return
-        t = Table(title="Trips in your library", title_justify="left", title_style="bold", box=None, padding=(0, 2))
+        t = Table(title=f"Trips in your library ({len(rows)})", title_justify="left", title_style="bold", box=None,
+                  padding=(0, 2))
         t.add_column("#", style="bold")
         t.add_column("Folder", style=ACCENT)
         t.add_column("Dates")
@@ -588,7 +592,8 @@ class App:
         console.print()
         console.print(t)
         console.print()
-        info("[dim]/rename <#> <name> · /merge <#> <#> \\[name] · /split <#> <date> \\[name] · /undo takes a change back[/]")
+        info("[dim]/rename <#> <name> · /merge <#> <#> \\[name] · /split <#> <date> \\[name] · /untrip <#> · "
+             "/undo takes a change back[/]")
 
     def cmd_trip_edit(self, cmd: str, args: str) -> None:
         if self.blocked():
@@ -610,7 +615,7 @@ class App:
                 r = trips_mod.merge_trips(self.lib, parts[0], parts[1], parts[2] if len(parts) > 2 else None, command)
                 ok(f"Merged {' and '.join(escape(x) + '/' for x in r['from'])} into {escape(r['into'])}/ "
                    f"({r['moved']:,} files moved).")
-            else:
+            elif cmd == "/split":
                 parts = args.split(None, 2)
                 if len(parts) < 2:
                     error("Use: /split <trip> <date> [name], e.g. /split mallorca_2025 2025-07-19")
@@ -621,6 +626,13 @@ class App:
                                          self.s, self.places, command)
                 ok(f"Moved {r['moved']:,} files from {escape(r['old'])}/ into the new "
                    f"{trips_mod.KIND_LABEL[r['kind']]} {escape(r['new'])}/.")
+            elif cmd == "/untrip":
+                if not args.strip():
+                    error("Use: /untrip <trip>, e.g. /untrip zaafarana_2020 (or its number from /trips)")
+                    return
+                r = trips_mod.untrip(self.lib, args.strip(), self.s, command)
+                ok(f"{escape(r['old'])}/ is no longer {trips_mod.a_kind(r['kind'])}: moved {r['moved']:,} files "
+                   f"into {', '.join(y + '/' for y in r['into'])}. Later sorts remember it.")
         except ValueError as e:
             error(escape(str(e)))
             return
@@ -880,11 +892,13 @@ class App:
 
     def preview_loop(self, source: Path, items: list[Item], ignored: int, web: bool = False,
                      merge: bool = False) -> None:
-        # /rename, /merge and /split typed here, replayed when a setting change makes the plan again.
+        # /rename, /merge, /split and /untrip typed here, replayed when a setting change makes the plan again.
         edits: list[tuple] = []
+        # Merging another sorted folder: its "not a trip" choices count here too.
+        theirs = read_not_trips(source) if merge else []
 
         def make_plan() -> Plan:
-            p = build_plan(source, items, ignored, self.lib, self.s, self.places)
+            p = build_plan(source, items, ignored, self.lib, self.s, self.places, theirs)
             if merge:
                 keep_folder_names(p, source)
             dropped = apply_edits(p, edits, self.places)
@@ -937,8 +951,9 @@ class App:
                 if trip:
                     edits.append(("rename", trip.start, trip.custom))
                 continue
-            if cmd in ("/merge", "/split"):
-                edit = (self.preview_merge if cmd == "/merge" else self.preview_split)(plan, args)
+            if cmd in ("/merge", "/split", "/untrip"):
+                edit = {"/merge": self.preview_merge, "/split": self.preview_split,
+                        "/untrip": self.preview_untrip}[cmd](plan, args)
                 if edit:
                     edits.append(edit)
                     plan.assign_names()
@@ -956,7 +971,7 @@ class App:
             if cmd == "/help":
                 self.help(preview=True)
                 continue
-            error("In the preview: /go, /web, /rename, /merge, /split, /cancel, /set, /settings, /help, /quit")
+            error("In the preview: /go, /web, /rename, /merge, /split, /untrip, /cancel, /set, /settings, /help, /quit")
 
     def rename(self, plan: Plan, args: str):
         parts = args.split(None, 1)
@@ -1016,6 +1031,24 @@ class App:
         ok(f"Split: photos from {_fmt_days(new.start, new.start)} on are now trip {new.number}.")
         return ("split", start, day, name)
 
+    def preview_untrip(self, plan: Plan, args: str) -> tuple | None:
+        if not args.strip().isdigit():
+            error("Use: /untrip <#>, e.g. /untrip 1")
+            return None
+        t = plan.trip(int(args))
+        if t is None:
+            error(f"There is no trip number {args.strip()}.")
+            return None
+        name, kind = t.rel_dir(plan.settings), t.kind
+        try:
+            years = drop_trip(plan, t)
+        except ValueError as e:
+            error(str(e))
+            return None
+        ok(f"{escape(name)}/ is no longer {trips_mod.a_kind(kind)}: its photos go into "
+           f"{', '.join(f'{y}/' for y in years)}.")
+        return ("untrip", t.start)
+
     def show_preview(self, plan: Plan, scanned: list[Item]) -> None:
         s = plan.settings
         photos, videos = _count(scanned)
@@ -1036,7 +1069,8 @@ class App:
         for it in loose:
             by_year.setdefault(it.taken.year, []).append(it)
         if by_year:
-            t = Table(title="Year folders", title_justify="left", title_style="bold", box=None, padding=(0, 2))
+            t = Table(title=f"Year folders ({len(by_year)})", title_justify="left", title_style="bold", box=None,
+                      padding=(0, 2))
             t.add_column("Folder", style=ACCENT)
             t.add_column("Photos", justify="right")
             t.add_column("Videos", justify="right")
@@ -1057,15 +1091,16 @@ class App:
             console.print()
             console.print(t)
 
-        for kind, title in (
-            ("trip", "Trips"),
-            ("daytrip", "Day trips (inside the year folder)"),
-            ("event", "Events at home (inside the year folder)"),
+        for kind, title, note in (
+            ("trip", "Trips", ""),
+            ("daytrip", "Day trips", " [dim]inside the year folder[/]"),
+            ("event", "Events at home", " [dim]inside the year folder[/]"),
         ):
             trips = [tr for tr in plan.trips if tr.kind == kind]
             if not trips:
                 continue
-            t = Table(title=title, title_justify="left", title_style="bold", box=None, padding=(0, 2))
+            t = Table(title=f"{title} ({len(trips)}){note}", title_justify="left", title_style="bold", box=None,
+                      padding=(0, 2))
             t.add_column("#", style="bold")
             t.add_column("Folder", style=ACCENT)
             t.add_column("Dates")
@@ -1099,7 +1134,8 @@ class App:
         console.print()
         info(f"[bold {ACCENT}]/go[/] to copy · [bold {ACCENT}]/web[/] to see it with your photos · "
              f"[bold {ACCENT}]/rename[/] <#> <name> · [bold {ACCENT}]/merge[/] <#> <#> · "
-             f"[bold {ACCENT}]/split[/] <#> <date> · [bold {ACCENT}]/set[/] <setting> <value> · [bold {ACCENT}]/cancel[/]")
+             f"[bold {ACCENT}]/split[/] <#> <date> · [bold {ACCENT}]/untrip[/] <#> · "
+             f"[bold {ACCENT}]/set[/] <setting> <value> · [bold {ACCENT}]/cancel[/]")
 
     def show_stopped(self, e: Stopped) -> None:
         console.print()
@@ -1188,7 +1224,7 @@ class App:
             self.cmd_trips()
         elif cmd == "/merge" and args.strip() and parse_path(args).is_dir():
             self.cmd_merge_library(args)
-        elif cmd in ("/rename", "/merge", "/split"):
+        elif cmd in ("/rename", "/merge", "/split", "/untrip"):
             self.cmd_trip_edit(cmd, args)
         elif cmd == "/web":
             self.cmd_web(args)

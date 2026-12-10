@@ -20,17 +20,17 @@ DEC 2026_folded/             the sorted copy, made next to it
 ## Features
 
 - **Year, trip and event folders**, based on each photo's date and GPS. Trips are named after the place, using place data that comes with the tool.
-- **A preview before anything is copied.** You can rename, merge or split trips there.
+- **A preview before anything is copied.** You can rename, merge or split trips there, or say one isn't a trip.
 - **Duplicates.**
   - Exact copies are skipped.
   - Resized or recompressed copies and burst shots go to `_review/`, with a side-by-side comparison image.
   - Go through them with `/review`. Anything you delete goes to the Trash.
 - **Screenshots, messenger files** (WhatsApp, Telegram, Signal) **and videos** get their own folders. Live Photos stay together.
-- **Change trips later.** Rename, merge or split trips that are already sorted.
+- **Change trips later.** Rename, merge or split trips that are already sorted, or put a trip back into its year folder (`/untrip`). Fotofold remembers that, so the next sort doesn't make it a trip again.
 - **Safe to stop.**
   - `/undo` takes back the last sort or trip change.
   - If copying stops (full drive, unplugged drive, Ctrl-C), `/resume` carries on where it stopped.
-- **A web version.** `/web` shows the preview or your library in your browser, with your photos: rename, merge and split trips, copy, and go through duplicates by clicking.
+- **A web version.** `/web` shows the preview or your library in your browser, with your photos: rename, merge and split trips (or click *not a trip*), copy, and go through duplicates on their own tab.
 - **Fast on Mac drives (APFS).** Copies on the same drive take no extra space.
 
 ## Setup
@@ -65,10 +65,10 @@ First, tell it where home is: photos taken at home go into the year folder inste
 ## Using it
 
 1. Drag a folder into the terminal window (or type `/sort <folder>`). Fotofold scans it and shows a preview of where everything will go, with **From** (your folder) and **Into** (where the sorted copies go).
-2. Change trips in the preview if you like: `/rename 2 ibiza`, `/merge 2 3 spain` or `/split 2 2025-07-20`.
+2. Change trips in the preview if you like: `/rename 2 ibiza`, `/merge 2 3 spain`, `/split 2 2025-07-20` or `/untrip 2`.
 3. Type `/go` to copy.
 
-Prefer clicking? `cd` into the folder with the photos, start `photosorter` there and type `/web` (or type `/web` in the preview). The preview opens in your browser, with your photos. Started somewhere without photos, `/web` shows your library instead: trips, duplicates and Undo. Ctrl-C in the terminal, or **Back to terminal** on the page, closes it. It runs only on your own computer.
+Prefer clicking? `cd` into the folder with the photos, start `photosorter` there and type `/web` (or type `/web` in the preview). The preview opens in your browser, with your photos. Started somewhere without photos, `/web` shows your library instead: your trips and the duplicates (each on its own tab) and Undo. Ctrl-C in the terminal, or **Back to terminal** on the page, closes it. It runs only on your own computer.
 
 **Where the copies go.** The first time, into a new folder next to the one you sort: `DEC 2026` → `DEC 2026_folded`. That's your library from then on. When you sort another folder later, Fotofold asks: a new `<folder>_folded` next to it, or add to your library? Adding means one archive: photos you already have are skipped, and new photos from a trip you already have join that trip's folder. Sorting the same folder again only copies what's new.
 
@@ -83,6 +83,7 @@ Starting Fotofold inside a `_folded` folder (or `/library <folder>`) opens that 
 | `/restore <n\|all>` | Sort what's left in a review group into the right folders |
 | `/trips` | List the trips in your library |
 | `/rename`, `/merge`, `/split` | Change trips, in the preview or afterwards |
+| `/untrip` | Not a trip: its photos go into the year folder, and later sorts remember it |
 | `/merge <folder>` | Add another sorted folder to your library |
 | `/library [folder]` | Show your library, or switch to another sorted folder |
 | `/undo` | Undo the last sort or trip change |

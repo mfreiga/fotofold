@@ -154,6 +154,7 @@ class Plan:
     ignored_files: int
     trip_of: dict[int, Trip] = field(default_factory=dict)
     taken_dirs: set[str] = field(default_factory=set)  # folders already in the output
+    not_trips: list[tuple[str, date, date]] = field(default_factory=list)  # /untrip, saved when copying
 
     def dest_dir(self, item: Item) -> str:
         trip = self.trip_of.get(id(item))
@@ -243,8 +244,22 @@ def split_trip(plan: Plan, t: Trip, day: date, places: Places, name: str | None 
     return new
 
 
+def drop_trip(plan: Plan, t: Trip) -> list[int]:
+    """Not a trip (preview only): its photos go into their year folder like any other photo,
+    and later sorts remember it. Returns the years they go into."""
+    if t.existing_dir:
+        raise ValueError(f"Trip {t.number} adds photos to {t.existing_dir}, which you already have. "
+                         "Use /untrip on it after sorting.")
+    plan.trips.remove(t)
+    for it in t.items:
+        plan.trip_of.pop(id(it), None)
+    plan.not_trips.append((t.kind, t.start, t.end))
+    plan.renumber()
+    return sorted({it.taken.year for it in t.items})
+
+
 def apply_edits(plan: Plan, edits: list[tuple], places: Places) -> int:
-    """Replay the /rename, /merge and /split typed in the preview on a plan that was made
+    """Replay the /rename, /merge, /split and /untrip typed in the preview on a plan that was made
     again (after a setting changed). Trips are found by their first day. Returns how many
     changes no longer fit and were left out."""
     dropped = 0
@@ -260,6 +275,9 @@ def apply_edits(plan: Plan, edits: list[tuple], places: Places) -> int:
             elif op == "split":
                 start, day, name = args
                 split_trip(plan, by_start[start], day, places, name)
+            elif op == "untrip":
+                (start,) = args
+                drop_trip(plan, by_start[start])
         except (KeyError, ValueError):
             dropped += 1
     return dropped
@@ -435,11 +453,16 @@ def _split_by_region(run: list[Item], places: list[Place], s: Settings) -> list[
 
 
 def find_trips(
-    items: list[Item], s: Settings, places: Places, existing: list[LibraryTrip]
+    items: list[Item], s: Settings, places: Places, existing: list[LibraryTrip],
+    not_trips: list[tuple[str, date, date]] = (),
 ) -> list[Trip]:
     existing = [t for t in existing if t.kind != "event"]
+    # Days of trips you said aren't one: their photos stay in the year folder.
+    skip = [(a, b) for kind, a, b in not_trips if kind != "event"]
     located = sorted(
-        (it for it in items if it.taken and it.has_gps and not own_category(it, s)), key=lambda it: it.taken
+        (it for it in items if it.taken and it.has_gps and not own_category(it, s)
+         and not any(a <= it.taken.date() <= b for a, b in skip)),
+        key=lambda it: it.taken,
     )
     runs: list[list[Item]] = []
     current: list[Item] = []
@@ -477,16 +500,20 @@ def find_trips(
     return trips
 
 
-def find_events(items: list[Item], s: Settings, existing: list[LibraryTrip]) -> list[Trip]:
+def find_events(items: list[Item], s: Settings, existing: list[LibraryTrip],
+                not_trips: list[tuple[str, date, date]] = ()) -> list[Trip]:
     """Days at home with many photos (a birthday, a party) get a folder inside the year.
-    More photos from an event that was already sorted join its folder."""
+    More photos from an event that was already sorted join its folder; days you said
+    aren't an event don't get one."""
     if s.event_min_photos <= 0:
         return []
     old_events = {t.start: t for t in existing if t.kind == "event"}
+    skip = {a for kind, a, _ in not_trips if kind == "event"}
     by_day: dict[date, list[Item]] = defaultdict(list)
     for it in items:
         if it.taken and it.has_gps and not own_category(it, s) and at_home(it.lat, it.lon, s):
-            by_day[event_day(it.taken)].append(it)
+            if event_day(it.taken) not in skip:
+                by_day[event_day(it.taken)].append(it)
     events = []
     for day, day_items in sorted(by_day.items()):
         old = old_events.get(day)
@@ -572,14 +599,19 @@ def _set_fingerprint(it: Item, fp: tuple) -> None:
 
 
 def build_plan(
-    source: Path, items: list[Item], ignored: int, lib: Library, s: Settings, places: Places
+    source: Path, items: list[Item], ignored: int, lib: Library, s: Settings, places: Places,
+    more_not_trips: list[tuple[str, date, date]] | None = None,
 ) -> Plan:
+    """more_not_trips: "not a trip" choices made in another sorted folder (/merge <folder>);
+    they are saved in this library when copying."""
     library = lib.sorted_files()
     known = {r[0] for r in lib.db.execute("SELECT sha FROM files WHERE sha IS NOT NULL")}
     to_sort, groups, skipped, already = find_duplicates(items, library, known, s)
     lib_trips = lib.trips()
-    trips = find_trips(to_sort, s, places, lib_trips) + find_events(to_sort, s, lib_trips)
+    not_trips = lib.not_trips() + list(more_not_trips or [])
+    trips = find_trips(to_sort, s, places, lib_trips, not_trips) + find_events(to_sort, s, lib_trips, not_trips)
     plan = Plan(source, s, to_sort, trips, groups, skipped, already, ignored)
+    plan.not_trips = list(more_not_trips or [])
     plan.renumber()
     for t in trips:
         for it in t.items:

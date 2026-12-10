@@ -138,6 +138,8 @@ def prepare(plan: Plan, lib: Library) -> int:
         run = lib.start_run(str(plan.source), plan=_plan_summary(plan))
         for t in plan.trips:
             lib.save_trip(t.rel_dir(plan.settings), t.place, t.start, t.end, t.kind, run)
+        for kind, start, end in plan.not_trips:
+            lib.save_not_trip(kind, start, end, run)
         reserved: set[str] = set()
         jobs: list[tuple[str, dict]] = []
         placed: dict[int, str] = {}  # id(item) -> rel path of its copy

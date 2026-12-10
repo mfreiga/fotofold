@@ -29,7 +29,7 @@ from .executor import Stopped, apply, finish_group, undo_last
 from .fingerprint import DECODABLE
 from .geo import Places
 from .library import REVIEW_DIR, UNSORTED_DIR, Library, LibraryFile
-from .planner import Plan, merge_trips, own_category, resort_dir, split_trip
+from .planner import Plan, drop_trip, merge_trips, own_category, resort_dir, split_trip
 from .review import KIND_LABEL, _font  # importing review also teaches Pillow to read HEIC
 from .scan import Item
 from .settings import Settings, short_path
@@ -356,6 +356,22 @@ class WebSession:
                                  f"/split {ref} {day.isoformat()}" + (f" {name}" if name else ""))
         return {"message": f"Moved {r['moved']:,} files from {r['old']}/ into the new "
                            f"{trips_mod.KIND_LABEL[r['kind']]} {r['new']}/."}
+
+    def _do_untrip(self, data: dict) -> dict:
+        if self.mode == "preview":
+            plan = self._plan()
+            t = self._trip(data["number"])
+            name, kind, start = t.rel_dir(plan.settings), t.kind, t.start
+            years = drop_trip(plan, t)
+            plan.assign_names()
+            self.preview.edits.append(("untrip", start))
+            return {"message": f"{name}/ is no longer {trips_mod.a_kind(kind)}: its photos go into "
+                               + ", ".join(f"{y}/" for y in years)}
+        self._library_edit_ok()
+        ref = str(data["folder"])
+        r = trips_mod.untrip(self.lib, ref, self.s, f"/untrip {ref}")
+        return {"message": f"{r['old']}/ is no longer {trips_mod.a_kind(r['kind'])}: moved {r['moved']:,} files "
+                           f"into {', '.join(y + '/' for y in r['into'])}."}
 
     def _do_go(self, data: dict) -> dict:
         plan = self._plan()

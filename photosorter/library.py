@@ -2,6 +2,7 @@
 
 It remembers every file the tool sorted (so later dumps are checked against them for
 duplicates), the trips it made (so more photos from the same trip join the same folder),
+the trips you said are not trips (so a later sort doesn't make them again),
 the duplicate groups waiting for review, and every copy/move of each run (for /undo).
 A sort is written down as a list of jobs before anything is copied, so a sort that stops
 partway (full drive, unplugged drive, Ctrl-C) can be resumed or undone.
@@ -32,6 +33,10 @@ CREATE INDEX IF NOT EXISTS files_sha ON files(sha);
 CREATE TABLE IF NOT EXISTS trips (
     id INTEGER PRIMARY KEY, rel_dir TEXT NOT NULL, place TEXT, start TEXT, end TEXT,
     kind TEXT, run_id INTEGER
+);
+-- Trips, day trips and events you said aren't one (/untrip): photos from those days stay in their year.
+CREATE TABLE IF NOT EXISTS not_trips (
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL, run_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS groups (
     id INTEGER PRIMARY KEY, rel_dir TEXT NOT NULL, kind TEXT, keeper TEXT,
@@ -224,6 +229,16 @@ class Library:
                 (rel_dir, place, start.isoformat(), end.isoformat(), kind, run_id),
             )
 
+    def not_trips(self) -> list[tuple[str, date, date]]:
+        """(kind, start, end) of every trip you said isn't one."""
+        return [(r["kind"], date.fromisoformat(r["start"]), date.fromisoformat(r["end"]))
+                for r in self.db.execute("SELECT kind, start, end FROM not_trips")]
+
+    def save_not_trip(self, kind: str, start: date, end: date, run_id: int) -> None:
+        if (kind, start, end) not in self.not_trips():
+            self.db.execute("INSERT INTO not_trips (kind, start, end, run_id) VALUES (?,?,?,?)",
+                            (kind, start.isoformat(), end.isoformat(), run_id))
+
     # ---- review groups ----
 
     def next_group_number(self) -> int:
@@ -338,7 +353,22 @@ class Library:
     def forget_run(self, run_id: int) -> None:
         self.db.execute("DELETE FROM files WHERE run_id=?", (run_id,))
         self.db.execute("DELETE FROM trips WHERE run_id=?", (run_id,))
+        self.db.execute("DELETE FROM not_trips WHERE run_id=?", (run_id,))
         self.db.execute("DELETE FROM groups WHERE run_id=?", (run_id,))
         self.db.execute("DELETE FROM jobs WHERE run_id=?", (run_id,))
         self.db.execute("UPDATE runs SET undone=1 WHERE id=?", (run_id,))
         self.db.commit()
+
+
+def read_not_trips(root: Path) -> list[tuple[str, date, date]]:
+    """Library.not_trips() of another sorted folder, read without changing anything there."""
+    try:
+        uri = (root / INDEX_DIR / "index.db").resolve().as_uri() + "?mode=ro"
+        db = sqlite3.connect(uri, uri=True)
+        try:
+            rows = db.execute("SELECT kind, start, end FROM not_trips").fetchall()
+        finally:
+            db.close()
+    except sqlite3.Error:  # no index, or made before not_trips existed
+        return []
+    return [(k, date.fromisoformat(a), date.fromisoformat(b)) for k, a, b in rows]

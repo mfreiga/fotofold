@@ -25,9 +25,17 @@
   .brand { font-weight: 700; font-size: 18px; }
   .brand small { font-weight: 400; color: var(--dim); font-size: 12px; margin-left: 4px; }
   #subtitle { color: var(--dim); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #tabs { display: flex; gap: 2px; align-self: stretch; margin: -12px 0; }
+  .tab { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--dim);
+         font-weight: 600; padding: 0 12px; }
+  .tab:hover { color: var(--text); }
+  .tab.on { color: var(--text); border-bottom-color: var(--accent); }
+  .tab .count { font-weight: 400; margin-left: 3px; }
+  .tab .count.todo { color: var(--warn); font-weight: 600; }
   main { max-width: 1180px; margin: 0 auto; padding: 18px 24px 140px; }
   h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .04em; color: var(--dim);
        margin: 28px 0 10px; font-weight: 600; }
+  h2 .note { text-transform: none; letter-spacing: 0; font-weight: 400; margin-left: 8px; }
   code { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; }
   button { font: inherit; cursor: pointer; border-radius: 7px; border: 1px solid var(--line);
            background: var(--card); color: var(--text); padding: 6px 12px; }
@@ -35,6 +43,9 @@
   button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
   button.danger { color: var(--bad); }
   button.link { border: none; background: none; color: var(--accent); padding: 4px 6px; }
+  button.link.quiet { color: var(--dim); }
+  button.link.quiet:hover { color: var(--accent); }
+  .links { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
   button.small { padding: 2px 9px; font-size: 13px; }
   button:disabled { opacity: .45; cursor: default; }
   input[type=text] { font: inherit; padding: 6px 9px; border-radius: 7px; border: 1px solid var(--line);
@@ -105,6 +116,7 @@
 <body>
 <header>
   <div class="brand">Fotofold<small id="version"></small></div>
+  <nav id="tabs" hidden></nav>
   <div id="subtitle"></div>
   <button id="back" title="Close this page and continue in the terminal">Back to terminal</button>
 </header>
@@ -118,7 +130,8 @@
 "use strict";
 const TOKEN = new URLSearchParams(location.search).get("t") || "";
 const $ = (sel) => document.querySelector(sel);
-const KINDS = [["trip", "Trips"], ["daytrip", "Day trips (inside the year folder)"], ["event", "Events at home (inside the year folder)"]];
+const KINDS = [["trip", "Trips", ""], ["daytrip", "Day trips", "inside the year folder"],
+               ["event", "Events at home", "inside the year folder"]];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
@@ -129,6 +142,7 @@ let renaming = null;        // card being renamed
 const open = new Set();     // cards with "Show all" open
 const details = new Map();  // their photos, by day
 const ticks = new Map();    // duplicate group id -> ids ticked for deleting
+let tab = "trips";          // library view: "trips" or "dups"
 
 // ---------------------------------------------------------------- talking to Fotofold
 
@@ -237,6 +251,7 @@ function render() {
   const main = $("#main");
   main.replaceChildren();
   if (S.mode === "preview") renderPreview(main); else renderLibrary(main);
+  renderTabs();
   renderBars();
   renderOverlay();
 }
@@ -255,7 +270,7 @@ function renderPreview(main) {
     p.ignored ? el("span", { class: "dim", text: ` (${n(p.ignored)} other files ignored)` }) : ""));
   tripSections(main, p.trips, "preview");
   if (p.years.length) {
-    main.append(el("h2", { text: "Year folders" }), ...p.years.map(yearCard));
+    main.append(el("h2", { text: `Year folders (${n(p.years.length)})` }), ...p.years.map(yearCard));
   }
   const notes = [];
   if (p.undated) notes.push(`No date found: ${n(p.undated)} → ${p.unsorted_dir}/`);
@@ -266,9 +281,12 @@ function renderPreview(main) {
 }
 
 function tripSections(main, trips, where) {
-  for (const [kind, title] of KINDS) {
+  for (const [kind, title, note] of KINDS) {
     const list = trips.filter((t) => t.kind === kind);
-    if (list.length) main.append(el("h2", { text: title }), ...list.map((t) => tripCard(t, where)));
+    if (list.length) {
+      main.append(el("h2", {}, `${title} (${n(list.length)})`, note ? el("span", { class: "note", text: note }) : ""),
+                  ...list.map((t) => tripCard(t, where)));
+    }
   }
 }
 
@@ -297,6 +315,14 @@ function tripCard(t, where) {
   }
   const total = t.photos + t.videos;
   const isOpen = open.has(key);
+  const showAll = total > t.thumbs.length || isOpen || t.can_split
+    ? el("button", { class: "link", onclick: () => toggleDetail(key, where === "preview"
+        ? { what: "trip", number: t.number } : { what: "libtrip", folder: t.folder }) },
+        isOpen ? "Hide" : (t.can_split ? `Show all ${n(total)} · split` : `Show all ${n(total)}`))
+    : "";
+  const notTrip = where === "preview" && t.existing ? ""
+    : el("button", { class: "link quiet", title: "Put these photos into the year folder instead",
+                     onclick: () => untrip(t, where) }, t.kind === "event" ? "not an event" : "not a trip");
   const card = el("div", { class: "card" + (isSel ? " selected" : "") },
     el("div", { class: "head" },
       el("input", { type: "checkbox", title: "Tick two trips to merge them", checked: isSel,
@@ -304,11 +330,7 @@ function tripCard(t, where) {
       el("div", { class: "titles" }, title,
         el("div", { class: "meta" }, `${t.folder}/ · ${fmtDays(t.start, t.end)} · ${counts(t)}`,
           where === "preview" && t.existing ? " · adds to a folder you already have" : "")),
-      total > t.thumbs.length || isOpen || t.can_split
-        ? el("button", { class: "link", onclick: () => toggleDetail(key, where === "preview"
-            ? { what: "trip", number: t.number } : { what: "libtrip", folder: t.folder }) },
-            isOpen ? "Hide" : (t.can_split ? `Show all ${n(total)} · split` : `Show all ${n(total)}`))
-        : ""),
+      el("div", { class: "links" }, showAll, notTrip)),
     isOpen ? "" : el("div", { class: "strip" }, t.thumbs.map(thumb)));
   if (isOpen) card.append(detailView(key, t, where));
   return card;
@@ -367,6 +389,17 @@ function split(t, where, iso) {
   change("split", where === "preview" ? { number: t.number, day: iso, name } : { folder: t.folder, day: iso, name });
 }
 
+function untrip(t, where) {
+  const years = [...new Set([t.start.slice(0, 4), t.end.slice(0, 4)])].map((y) => y + "/").join(" and ");
+  const what = t.kind === "event" ? "an event" : t.kind === "daytrip" ? "a day trip" : "a trip";
+  const files = plural(t.photos + t.videos, "file");
+  const question = where === "preview"
+    ? `Not ${what}? Its ${files} go into ${years} with your other photos.\n\nLater sorts remember this.`
+    : `Not ${what}? The ${files} in ${t.folder}/ move into ${years}.\n\nLater sorts remember this. Undo takes it back.`;
+  if (!confirm(question)) return;
+  change("untrip", where === "preview" ? { number: t.number } : { folder: t.folder });
+}
+
 function toggleSelect(t, key) {
   const i = selected.findIndex((x) => x.key === key);
   if (i >= 0) selected.splice(i, 1);
@@ -388,7 +421,13 @@ function doneCard() {
     s.missing ? el("p", { class: "dim", text: `${n(s.missing)} file(s) were no longer in the folder being sorted and were skipped.` }) : "",
     s.review_groups ? el("p", { text: `${plural(s.review_groups, "duplicate group")} to check in your library.` }) : "",
     el("p", { class: "dim", text: "Changed your mind? Undo is in the library view." }),
-    el("div", { class: "actions" }, el("button", { class: "primary", onclick: () => change("library") }, "Open your library")));
+    el("div", { class: "actions" }, el("button", { class: "primary", onclick: () => openLibrary("trips") }, "Open your library"),
+      s.review_groups ? el("button", { onclick: () => openLibrary("dups") }, "Check the duplicates") : ""));
+}
+
+function openLibrary(which) {
+  tab = which;
+  change("library");
 }
 
 function stoppedCard() {
@@ -397,7 +436,7 @@ function stoppedCard() {
     el("h1", { text: `Stopped after ${n(s.done)} of ${n(s.total)}: ${s.reason}.` }),
     el("p", { text: "Nothing is half-copied, and your originals are untouched." }),
     el("p", {}, "Type ", el("code", { text: "/resume" }), " in the terminal to carry on (also after closing Fotofold), or Undo in the library view to remove what it copied."),
-    el("div", { class: "actions" }, el("button", { onclick: () => change("library") }, "Open your library")));
+    el("div", { class: "actions" }, el("button", { onclick: () => openLibrary("trips") }, "Open your library")));
 }
 
 function renderLibrary(main) {
@@ -409,8 +448,11 @@ function renderLibrary(main) {
       " in the terminal to finish it, or Undo to remove it. Trips can't be changed until then.")));
   }
   if (L.last) main.append(undoBanner(L.last));
-  if (L.trips.length) tripSections(main, L.trips, "library");
-  else main.append(el("p", { class: "dim", text: "No trips, day trips or events in your library yet." }));
+  if (tab === "trips") {
+    if (L.trips.length) tripSections(main, L.trips, "library");
+    else main.append(el("p", { class: "dim", text: "No trips, day trips or events in your library yet." }));
+    return;
+  }
   main.append(el("h2", { text: L.groups.length ? `Duplicates to check (${n(L.groups.length)})` : "Duplicates" }));
   if (!L.groups.length) main.append(el("p", { class: "dim", text: "No duplicates waiting." }));
   else {
@@ -418,6 +460,19 @@ function renderLibrary(main) {
       "Tick what you don't want and click Delete (it goes to the Trash); everything left gets sorted into its folder." }));
     for (const g of L.groups) main.append(groupCard(g));
   }
+}
+
+function renderTabs() {
+  const nav = $("#tabs");
+  nav.hidden = S.mode !== "library";
+  if (nav.hidden) return nav.replaceChildren();
+  const L = S.library;
+  const button = (which, label, count, todo) => el("button", {
+      class: "tab" + (tab === which ? " on" : ""),
+      onclick: () => { if (tab !== which) { tab = which; selected = []; renaming = null; render(); window.scrollTo(0, 0); } } },
+    label, el("span", { class: "count" + (todo ? " todo" : ""), text: n(count) }));
+  nav.replaceChildren(button("trips", "Trips", L.trips.length, false),
+                      button("dups", "Duplicates", L.groups.length, L.groups.length > 0));
 }
 
 function undoBanner(last) {
@@ -542,7 +597,7 @@ function renderOverlay() {
 function showClosed() {
   if (closed) return;
   closed = true;
-  for (const id of ["#footer", "#mergebar", "#overlay", "#back"]) $(id).hidden = true;
+  for (const id of ["#footer", "#mergebar", "#overlay", "#back", "#tabs"]) $(id).hidden = true;
   $("#subtitle").textContent = "";
   $("#main").replaceChildren(el("div", { class: "card done" },
     el("h1", { text: "You're back in the terminal." }),

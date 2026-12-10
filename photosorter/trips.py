@@ -1,4 +1,4 @@
-"""Change trips that are already sorted: /trips, /rename, /merge and /split.
+"""Change trips that are already sorted: /trips, /rename, /merge, /split and /untrip.
 
 Only files inside the library move (on the same drive a move is just a rename), never the
 originals. Every change is recorded as its own run, so /undo puts everything back.
@@ -14,10 +14,16 @@ from pathlib import Path
 from .executor import _targets, refresh_overview
 from .geo import Places
 from .library import Library, LibraryFile
-from .planner import _trip_place, folder_name
+from .planner import _trip_place, folder_for, folder_name
 from .settings import Settings
 
 KIND_LABEL = {"trip": "trip", "daytrip": "day trip", "event": "event"}
+
+
+def a_kind(kind: str) -> str:
+    """"a trip", "a day trip", "an event"."""
+    label = KIND_LABEL.get(kind, kind)
+    return ("an " if label[:1] in "aeiou" else "a ") + label
 
 
 def library_trips(lib: Library) -> list[sqlite3.Row]:
@@ -254,5 +260,27 @@ def split_trip(lib: Library, ref: str, day: date, name: str | None, s: Settings,
         lib.db.execute("UPDATE trips SET start=?, end=? WHERE id=?", (first.isoformat(), last.isoformat(), t["id"]))
         edit.new_trip(new_rel, place, start, end, kind)
         return {"old": t["rel_dir"], "new": new_rel, "kind": kind}
+
+    return _run_edit(lib, command, change)
+
+
+def untrip(lib: Library, ref: str, s: Settings, command: str) -> dict:
+    """Not a trip: move its files into their year folders (like photos that aren't on a trip)
+    and remember it, so later sorts don't make it again."""
+    t = find_trip(lib, ref)
+    start, end = date.fromisoformat(t["start"]), date.fromisoformat(t["end"])
+
+    def change(edit: _Edit) -> dict:
+        edit.remember_trip(t["id"])
+        years = set()
+        for f in trip_files(lib, t["rel_dir"]):
+            dst = folder_for(f, None, s)
+            years.add(dst.split("/")[0])
+            edit.move_file(f, lib.root / dst)
+        # Anything put there by hand goes into the year folder too.
+        edit.move_folder(t["rel_dir"], str(start.year))
+        lib.db.execute("DELETE FROM trips WHERE id=?", (t["id"],))
+        lib.save_not_trip(t["kind"], start, end, edit.run)
+        return {"old": t["rel_dir"], "kind": t["kind"], "into": sorted(years) or [str(start.year)]}
 
     return _run_edit(lib, command, change)
