@@ -70,6 +70,15 @@
   .thumb { width: 96px; height: 96px; object-fit: cover; border-radius: 6px; background: var(--line); cursor: zoom-in; flex: none; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 6px; }
   .grid .thumb { width: 100%; height: auto; aspect-ratio: 1; }
+  .tb { position: relative; flex: none; }
+  .tb .x { position: absolute; top: 4px; right: 4px; width: 24px; height: 24px; padding: 0; border-radius: 50%;
+           border: none; background: rgba(0,0,0,.65); color: #fff; font-size: 12px; line-height: 24px;
+           opacity: 0; transition: opacity .12s; }
+  .tb:hover .x, .tb .x:focus { opacity: 1; }
+  .tb .x:hover { background: var(--bad); }
+  @media (hover: none) { .tb .x { opacity: .85; } }
+  button.link.del { color: var(--dim); }
+  button.link.del:hover { color: var(--bad); }
   .detail { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 4px; }
   .dayhead { display: flex; align-items: center; gap: 10px; margin: 12px 0 6px; font-weight: 600; font-size: 14px; }
   .dayhead .dim { font-weight: 400; }
@@ -141,6 +150,7 @@ let selected = [];          // trips ticked for merging
 let renaming = null;        // card being renamed
 const open = new Set();     // cards with "Show all" open
 const details = new Map();  // their photos, by day
+const detailReq = new Map(); // what to ask Fotofold for them
 const ticks = new Map();    // duplicate group id -> ids ticked for deleting
 let tab = "trips";          // library view: "trips" or "dups"
 
@@ -219,6 +229,48 @@ function thumb(id) {
   return el("img", { class: "thumb", src: `/thumb/${id}?t=${encodeURIComponent(TOKEN)}`, loading: "lazy", alt: "",
                      onclick: () => showBig(id) });
 }
+// A thumbnail with a delete button (on hover).
+function delThumb(id) {
+  const lib = S.mode === "library";
+  return el("div", { class: "tb" }, thumb(id),
+    el("button", { class: "x", title: lib ? "Move to the Trash" : "Delete from the copy (your original stays)",
+                   "aria-label": "Delete", onclick: (e) => { e.stopPropagation(); deletePhotos([id]); } }, "✕"));
+}
+
+// ---------------------------------------------------------------- deleting
+
+// One photo: in the preview it's just not copied; in the library it goes to the Trash.
+async function deletePhotos(ids) {
+  const lib = S.mode === "library";
+  if (lib && !confirm(`Move ${ids.length === 1 ? "this photo" : plural(ids.length, "photo")} to the Trash?\n\n` +
+                      "Undo can't bring it back, but you can put it back from the Trash.")) return;
+  const j = await api(lib ? "trash" : "leave_out", { thumbs: ids });
+  if (j.ok) await keepOpen(j.reshuffled);
+  render();
+}
+
+// A whole trip, day trip, event or year folder.
+async function deleteFolder(folder, files, data) {
+  const lib = S.mode === "library";
+  const question = lib
+    ? `Move ${folder}/ and everything in it (${plural(files, "file")}) to the Trash?\n\n` +
+      "Undo can't bring it back, but you can put it back from the Trash."
+    : `Delete ${folder}/ from the copy? Its ${plural(files, "file")} won't be copied.\n\n` +
+      "Your originals aren't touched, and you can bring them back before copying.";
+  if (!confirm(question)) return;
+  await change(lib ? "trash" : "leave_out", data);
+}
+
+// After deleting single photos: keep the open "Show all" views open, with their photos now.
+async function keepOpen(reshuffled) {
+  if (reshuffled) { open.clear(); details.clear(); return; }  // trips were renumbered or went away
+  for (const key of [...open]) {
+    const r = await fetch("/api/detail", { method: "POST", body: JSON.stringify(detailReq.get(key)),
+      headers: { "Content-Type": "application/json", "X-Fotofold": TOKEN } }).then((r) => r.json()).catch(() => null);
+    if (r && r.ok) { details.set(key, r.days); if (r.state) S = r.state; }
+    else { open.delete(key); details.delete(key); }
+  }
+}
 function showBig(id) {
   const box = $("#lightbox");
   box.querySelector("img").src = `/thumb/${id}?t=${encodeURIComponent(TOKEN)}&big=1`;
@@ -277,7 +329,12 @@ function renderPreview(main) {
   if (p.groups) notes.push(`Duplicates: ${plural(p.groups, "group")}, ${n(p.extras)} file(s) → ${p.review_dir}/ to check (in the library view after copying)`);
   if (p.identical) notes.push(`Identical copies skipped: ${n(p.identical)}` + (p.already ? ` (${n(p.already)} already in your library)` : ""));
   if (p.rename_by_date) notes.push("Files get renamed to their date, like 2025-07-14_15-32-10.jpg (rename_by_date is on)");
-  if (notes.length) main.append(el("h2", { text: "Also" }), el("ul", { class: "notes" }, notes.map((t) => el("li", { text: t }))));
+  const items = notes.map((t) => el("li", { text: t }));
+  if (p.left_out) {
+    items.unshift(el("li", {}, `Deleted from the copy: ${plural(p.left_out, "file")} (your originals aren't touched) `,
+      p.can_bring_back ? el("button", { class: "small", onclick: () => change("bring_back") }, "Bring them back") : ""));
+  }
+  if (items.length) main.append(el("h2", { text: "Also" }), el("ul", { class: "notes" }, items));
 }
 
 function tripSections(main, trips, where) {
@@ -323,6 +380,9 @@ function tripCard(t, where) {
   const notTrip = where === "preview" && t.existing ? ""
     : el("button", { class: "link quiet", title: "Put these photos into the year folder instead",
                      onclick: () => untrip(t, where) }, t.kind === "event" ? "not an event" : "not a trip");
+  const lib = where !== "preview";
+  const delFolder = el("button", { class: "link del", title: lib ? "Move this folder to the Trash" : "Don't copy this folder",
+    onclick: () => deleteFolder(t.folder, total, lib ? { folder: t.folder } : { number: t.number }) }, "delete");
   const card = el("div", { class: "card" + (isSel ? " selected" : "") },
     el("div", { class: "head" },
       el("input", { type: "checkbox", title: "Tick two trips to merge them", checked: isSel,
@@ -330,8 +390,8 @@ function tripCard(t, where) {
       el("div", { class: "titles" }, title,
         el("div", { class: "meta" }, `${t.folder}/ · ${fmtDays(t.start, t.end)} · ${counts(t)}`,
           where === "preview" && t.existing ? " · adds to a folder you already have" : "")),
-      el("div", { class: "links" }, showAll, notTrip)),
-    isOpen ? "" : el("div", { class: "strip" }, t.thumbs.map(thumb)));
+      el("div", { class: "links" }, showAll, notTrip, delFolder)),
+    isOpen ? "" : el("div", { class: "strip" }, t.thumbs.map(delThumb)));
   if (isOpen) card.append(detailView(key, t, where));
   return card;
 }
@@ -346,11 +406,14 @@ function yearCard(y) {
     el("div", { class: "head" },
       el("div", { class: "titles" }, el("div", { class: "title", text: y.folder }),
         el("div", { class: "meta" }, counts(y) + (extra ? ` · ${extra}` : ""))),
-      total > y.thumbs.length || isOpen
-        ? el("button", { class: "link", onclick: () => toggleDetail(key, { what: "year", year: y.year }) },
-            isOpen ? "Hide" : `Show all ${n(total)}`)
-        : ""),
-    isOpen ? "" : el("div", { class: "strip" }, y.thumbs.map(thumb)));
+      el("div", { class: "links" },
+        total > y.thumbs.length || isOpen
+          ? el("button", { class: "link", onclick: () => toggleDetail(key, { what: "year", year: y.year }) },
+              isOpen ? "Hide" : `Show all ${n(total)}`)
+          : "",
+        el("button", { class: "link del", title: "Don't copy this folder",
+                       onclick: () => deleteFolder(String(y.year), total, { year: y.year }) }, "delete"))),
+    isOpen ? "" : el("div", { class: "strip" }, y.thumbs.map(delThumb)));
   if (isOpen) card.append(detailView(key, y, "preview"));
   return card;
 }
@@ -358,6 +421,7 @@ function yearCard(y) {
 async function toggleDetail(key, data) {
   if (open.has(key)) { open.delete(key); render(); return; }
   open.add(key);
+  detailReq.set(key, data);
   render();
   if (!details.has(key)) {
     const j = await api("detail", data);
@@ -377,7 +441,7 @@ function detailView(key, t, where) {
       head.append(el("button", { class: "small", title: "Photos from this day on become a new trip",
                                  onclick: () => split(t, where, d.day) }, "Split here"));
     }
-    box.append(head, el("div", { class: "grid" }, d.thumbs.map(thumb)));
+    box.append(head, el("div", { class: "grid" }, d.thumbs.map(delThumb)));
   });
   return box;
 }

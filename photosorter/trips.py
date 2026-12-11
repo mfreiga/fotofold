@@ -11,7 +11,7 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 
-from .executor import _targets, refresh_overview
+from .executor import _targets, move_to_trash, refresh_overview
 from .geo import Places
 from .library import Library, LibraryFile
 from .planner import _trip_place, folder_for, folder_name
@@ -284,3 +284,55 @@ def untrip(lib: Library, ref: str, s: Settings, command: str) -> dict:
         return {"old": t["rel_dir"], "kind": t["kind"], "into": sorted(years) or [str(start.year)]}
 
     return _run_edit(lib, command, change)
+
+
+# ---------------------------------------------------------------- deleting (to the Trash)
+# Not recorded for /undo: what's deleted is in the Trash, and can be put back from there.
+
+
+def _forget_empty_trips(lib: Library) -> None:
+    """Trips whose folder has nothing left in it: remove the folder and forget the trip."""
+    for t in library_trips(lib):
+        d = lib.root / t["rel_dir"]
+        if not trip_files(lib, t["rel_dir"]):
+            _remove_empty(d)
+            if not d.exists():
+                lib.db.execute("DELETE FROM trips WHERE id=?", (t["id"],))
+    lib.db.commit()
+
+
+def delete_files(lib: Library, files: list[LibraryFile]) -> int:
+    """Move sorted files (with their Live Photo videos) to the Trash and forget them.
+    Returns how many files went to the Trash."""
+    trashed = 0
+    for f in files:
+        src = lib.root / f.rel_path
+        trashed += sum(1 for p in (src, *(src.parent / c for c in f.companions)) if p.exists())
+        move_to_trash(lib, f)
+    _forget_empty_trips(lib)
+    refresh_overview(lib)
+    return trashed
+
+
+def delete_trip(lib: Library, ref: str) -> dict:
+    """Move a whole trip, day trip or event folder to the Trash (everything in it, also files
+    put there by hand) and forget it."""
+    from send2trash import send2trash
+
+    t = find_trip(lib, ref)
+    root = lib.root.resolve()
+    d = (lib.root / t["rel_dir"]).resolve()
+    if d == root or root not in d.parents:
+        raise ValueError(f"{t['rel_dir']} isn't a folder inside your library.")
+    files = sum(1 for p in d.rglob("*") if p.is_file() and p.name != ".DS_Store") if d.exists() else 0
+    if d.exists():
+        send2trash(str(d))
+    prefix = t["rel_dir"].rstrip("/") + "/"
+    lib.db.execute("DELETE FROM files WHERE substr(rel_path, 1, ?) = ?", (len(prefix), prefix))
+    lib.db.execute("DELETE FROM trips WHERE id=?", (t["id"],))
+    lib.db.commit()
+    parent = Path(t["rel_dir"]).parent
+    if parent.as_posix() != ".":
+        _remove_empty(lib.root / parent)  # a year folder with nothing else in it
+    refresh_overview(lib)
+    return {"folder": t["rel_dir"], "kind": t["kind"], "files": files}

@@ -155,6 +155,7 @@ class Plan:
     trip_of: dict[int, Trip] = field(default_factory=dict)
     taken_dirs: set[str] = field(default_factory=set)  # folders already in the output
     not_trips: list[tuple[str, date, date]] = field(default_factory=list)  # /untrip, saved when copying
+    left_out: int = 0  # files deleted from the copy on the page (exclude_items)
 
     def dest_dir(self, item: Item) -> str:
         trip = self.trip_of.get(id(item))
@@ -258,6 +259,32 @@ def drop_trip(plan: Plan, t: Trip) -> list[int]:
     return sorted({it.taken.year for it in t.items})
 
 
+def exclude_items(plan: Plan, paths) -> int:
+    """Leave files out of the copy (preview only): they don't go into the sorted folder, and
+    neither do their duplicates from the folder being sorted. The originals aren't touched.
+    A trip or event left without photos goes away. Returns how many files were left out."""
+    paths = set(paths)
+    gone = {id(it) for it in plan.items if it.path in paths}
+    if not gone:
+        return 0
+    plan.items = [it for it in plan.items if id(it) not in gone]
+    dropped = [g for g in plan.groups if id(g.keeper) in gone]
+    plan.groups = [g for g in plan.groups if id(g.keeper) not in gone]
+    for t in list(plan.trips):
+        t.items = [it for it in t.items if id(it) not in gone]
+        if not t.items:
+            plan.trips.remove(t)
+        elif t.kind != "event":  # an event stays on its day
+            t.start = min(it.taken for it in t.items).date()
+            t.end = max(it.taken for it in t.items).date()
+    for i in gone:
+        plan.trip_of.pop(i, None)
+    count = len(gone) + sum(len([m for m in g.extras if isinstance(m, Item)]) for g in dropped)
+    plan.left_out += count
+    plan.renumber()
+    return count
+
+
 def apply_edits(plan: Plan, edits: list[tuple], places: Places) -> int:
     """Replay the /rename, /merge, /split and /untrip typed in the preview on a plan that was made
     again (after a setting changed). Trips are found by their first day. Returns how many
@@ -278,6 +305,9 @@ def apply_edits(plan: Plan, edits: list[tuple], places: Places) -> int:
             elif op == "untrip":
                 (start,) = args
                 drop_trip(plan, by_start[start])
+            elif op == "exclude":
+                (paths,) = args
+                exclude_items(plan, paths)
         except (KeyError, ValueError):
             dropped += 1
     return dropped

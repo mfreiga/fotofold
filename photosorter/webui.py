@@ -29,7 +29,7 @@ from .executor import Stopped, apply, finish_group, undo_last
 from .fingerprint import DECODABLE
 from .geo import Places
 from .library import REVIEW_DIR, UNSORTED_DIR, Library, LibraryFile
-from .planner import Plan, drop_trip, merge_trips, own_category, resort_dir, split_trip
+from .planner import Plan, drop_trip, exclude_items, merge_trips, own_category, resort_dir, split_trip
 from .review import KIND_LABEL, _font  # importing review also teaches Pillow to read HEIC
 from .scan import Item
 from .settings import Settings, short_path
@@ -48,6 +48,7 @@ class Preview:
     plan: Plan
     scanned: list[Item]
     edits: list[tuple]  # replayed by the terminal when a setting change makes the plan again
+    remake: Callable[[], Plan] | None = None  # makes the plan again from the scan, replaying edits
 
 
 class WebSession:
@@ -209,6 +210,7 @@ class WebSession:
             "groups": len(plan.groups), "extras": plan.extras_count(), "review_dir": REVIEW_DIR,
             "identical": plan.identical_skipped, "already": plan.already_in_library,
             "rename_by_date": s.rename_by_date, "copy_total": len(plan.items),
+            "left_out": plan.left_out, "can_bring_back": self.preview.remake is not None,
         }
 
     def _loose_by_year(self) -> dict[int, list[Item]]:
@@ -372,6 +374,71 @@ class WebSession:
         r = trips_mod.untrip(self.lib, ref, self.s, f"/untrip {ref}")
         return {"message": f"{r['old']}/ is no longer {trips_mod.a_kind(r['kind'])}: moved {r['moved']:,} files "
                            f"into {', '.join(y + '/' for y in r['into'])}."}
+
+    def _thumb_paths(self, data: dict) -> set[Path]:
+        paths = set()
+        for n in data.get("thumbs") or []:
+            n = int(n)
+            if not 0 <= n < len(self._paths):
+                raise ValueError("That photo isn't on the page anymore.")
+            paths.add(self._paths[n][0])
+        if not paths:
+            raise ValueError("Pick a photo.")
+        return paths
+
+    def _do_leave_out(self, data: dict) -> dict:
+        """Preview: delete photos, a trip or a year folder from the copy (the originals stay)."""
+        plan = self._plan()
+        before = [id(t) for t in plan.trips]
+        if "number" in data:
+            t = self._trip(data["number"])
+            what, paths = f"{t.rel_dir(plan.settings)}/", {it.path for it in t.items}
+        elif "year" in data:
+            what = f"{int(data['year'])}/"
+            paths = {it.path for it in self._loose_by_year().get(int(data["year"]), [])}
+        else:
+            what, paths = "", self._thumb_paths(data)
+        n = exclude_items(plan, paths)
+        if not n:
+            raise ValueError("Nothing left to delete there.")
+        plan.assign_names()
+        self.preview.edits.append(("exclude", frozenset(paths)))
+        text = f"Deleted {what} from the copy" if what else f"Deleted {n:,} file{'s' if n != 1 else ''} from the copy"
+        return {"message": f"{text}. Your originals aren't touched.",
+                "reshuffled": before != [id(t) for t in plan.trips]}
+
+    def _do_bring_back(self, data: dict) -> dict:
+        """Preview: put everything deleted from the copy back (other changes stay)."""
+        plan = self._plan()
+        if not plan.left_out:
+            raise ValueError("Nothing was deleted.")
+        if self.preview.remake is None:
+            raise ValueError("Go back to the terminal and sort the folder again to bring them back.")
+        n = plan.left_out
+        self.preview.edits[:] = [e for e in self.preview.edits if e[0] != "exclude"]
+        self.preview.plan = self.preview.remake()
+        return {"message": f"Brought back {n:,} file{'s' if n != 1 else ''}."}
+
+    def _do_trash(self, data: dict) -> dict:
+        """Library: move photos, or a whole trip folder, to the Trash."""
+        self._library_edit_ok()
+        if "folder" in data:
+            r = trips_mod.delete_trip(self.lib, str(data["folder"]))
+            return {"message": f"Moved {r['folder']}/ ({r['files']:,} files) to the Trash.", "reshuffled": True}
+        files = []
+        for path in self._thumb_paths(data):
+            try:
+                rel = path.relative_to(self.lib.root).as_posix()
+            except ValueError:
+                raise ValueError("That photo isn't in your library.") from None
+            f = self.lib.file_by_path(rel)
+            if f is None:
+                raise ValueError("That photo isn't in your library anymore.")
+            files.append(f)
+        trips_before = len(trips_mod.library_trips(self.lib))
+        n = trips_mod.delete_files(self.lib, files)
+        return {"message": f"Moved {n:,} file{'s' if n != 1 else ''} to the Trash.",
+                "reshuffled": len(trips_mod.library_trips(self.lib)) != trips_before}
 
     def _do_go(self, data: dict) -> dict:
         plan = self._plan()

@@ -31,6 +31,7 @@ DEC 2026_folded/             the sorted copy, made next to it
   - `/undo` takes back the last sort or trip change.
   - If copying stops (full drive, unplugged drive, Ctrl-C), `/resume` carries on where it stopped.
 - **A web version.** `/web` shows the preview or your library in your browser, with your photos: rename, merge and split trips (or click *not a trip*), copy, and go through duplicates on their own tab.
+- **Delete on the page.** Hover a photo and click ✕, or click *delete* on a folder. In the preview it just isn't copied (your originals stay, and *Bring them back* undoes it); in your library it goes to the Trash.
 - **Fast on Mac drives (APFS).** Copies on the same drive take no extra space.
 
 ## Setup

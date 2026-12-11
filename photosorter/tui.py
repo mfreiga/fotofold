@@ -736,16 +736,17 @@ class App:
         info("Back in the terminal.")
         return session
 
-    def web_preview(self, plan: Plan, items: list[Item], edits: list[tuple]) -> bool:
-        """/web in the preview. True when the copy ran there (the preview is over)."""
-        session = self.open_web(Preview(plan, items, edits))
+    def web_preview(self, preview: Preview) -> bool:
+        """/web in the preview. True when the copy ran there (the preview is over).
+        The page may make the plan again (preview.plan), so read it from there afterwards."""
+        session = self.open_web(preview)
         if session is not None and session.summary is not None:
             self.show_done(session.summary)
             return True
         if session is not None and session.stopped is not None:
             self.show_stopped(session.stopped)
             return True
-        self.show_preview(plan, items)
+        self.show_preview(preview.plan, preview.scanned)
         return False
 
     def cmd_sort(self, raw: str, web: bool = False, merge: bool = False) -> bool:
@@ -908,8 +909,16 @@ class App:
             return p
 
         plan = make_plan()
+
+        def on_page() -> bool:
+            nonlocal plan
+            preview = Preview(plan, items, edits, make_plan)
+            done = self.web_preview(preview)
+            plan = preview.plan
+            return done
+
         if web:
-            if self.web_preview(plan, items, edits):
+            if on_page():
                 return
         else:
             self.show_preview(plan, items)
@@ -938,7 +947,7 @@ class App:
                 self.show_done(summary)
                 return
             if cmd == "/web":
-                if self.web_preview(plan, items, edits):
+                if on_page():
                     return
                 continue
             if cmd == "/cancel" or cmd in QUIT:
@@ -1127,6 +1136,8 @@ class App:
         if plan.identical_skipped:
             extra = f", {plan.already_in_library} already in your library" if plan.already_in_library else ""
             info(f"Identical copies skipped: [bold]{plan.identical_skipped}[/] [dim](exact same file{extra})[/]")
+        if plan.left_out:
+            info(f"Deleted from the copy on the page: [bold]{plan.left_out:,}[/] [dim](your originals aren't touched)[/]")
         if s.rename_by_date:
             info("Files get renamed to their date, like 2025-07-14_15-32-10.jpg [dim](rename_by_date is on)[/]")
         info(f"[bold]{len(plan.items):,}[/] files will be copied into {escape(short(self.s.output_path))}. "

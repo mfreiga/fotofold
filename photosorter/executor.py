@@ -499,6 +499,8 @@ def undo_last(lib: Library) -> dict | None:
     for trip_id, row in trips_before:  # newest first, so the oldest state is put back last
         if row is None:
             lib.db.execute("DELETE FROM trips WHERE id=?", (trip_id,))
+        elif not (lib.root / row["rel_dir"]).exists():
+            lib.db.execute("DELETE FROM trips WHERE id=?", (trip_id,))  # deleted (to the Trash) since
         else:
             lib.db.execute(
                 "INSERT OR REPLACE INTO trips (id, rel_dir, place, start, end, kind, run_id) VALUES (?,?,?,?,?,?,?)",
